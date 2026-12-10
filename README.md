@@ -1,0 +1,129 @@
+# AcerLight
+
+[한국어 README](README.ko.md) · [Reverse Engineering Notes (EN)](docs/REVERSE_ENGINEERING.md) · [역공학 기술 노트 (KO)](docs/REVERSE_ENGINEERING.ko.md)
+
+> Unofficial open-source Windows utility for Acer laptops. Not affiliated with Acer Inc.
+
+An ultra-lightweight, standalone Windows 10/11 system tray & CLI replacement for **AcerSense / Acer Care Center / Quick Access** — controlling **80% / 100% battery charge limits** and **Silent / Normal / Performance thermal modes** directly through Windows ACPI-WMI (`root\WMI`), with **zero background sensor polling** and **zero OEM agent services**.
+
+Written in **Pure Rust + Win32 FFI + Native COM WMI** (`IWbemLocator` / `IWbemServices` / `IWbemClassObject`) with **zero external crates** and **zero runtime dependencies** (~310 KB single `.exe`, `0.07 MB` idle working set, `0.00%` idle CPU — measured live on Acer Swift Go 16 OLED).
+
+---
+
+## Download
+
+Grab the latest standalone `AcerLight.exe` (Windows x64) from [GitHub Releases](https://github.com/oddloop/AcerLight/releases/latest) — no installer or runtime required.
+
+---
+
+## Why AcerLight?
+
+To flip two simple switches (**80% battery charge limit** and **Silent / Normal / Performance**), modern Acer laptops ship an Electron/Angular `AcerSense` app plus multiple `LocalSystem` background services (`AcerQAAgent`, `AcerCCAgent`, `AcerDIAgent`, `AcerServiceSvc`, `AcerEZSvc`, `AcerDeviceEnablingServiceV2`).
+
+**AcerLight** talks straight to the firmware's ACPI-WMI endpoints:
+- **`root\WMI:BatteryControl`** (`{79772EC5-04B1-4BFD-843C-61E7F77B6CC9}`) — 80% / 100% charge limit (shared across Swift, Aspire, TravelMate, Nitro, and Predator lines)
+- **`root\WMI:APGeAction`** — `Normal` (`0x0000_0007`), `Silent` (`0x0002_0007`), `Performance` (`0x0003_0007`) with readback verification (`0x60000` / `0x60200` / `0x60300`)
+
+---
+
+## Features
+
+- **Zero-dependency native footprint**: Single **~310 KB** standalone `.exe`. Zero external Rust crates, no .NET Runtime, no Electron, no WinRing0/kernel driver hacks.
+- **Zero background polling**: Hardware state is queried strictly on demand (when opening the tray menu, clicking an action, or invoking a CLI command). Automatic Windows **EcoQoS** + idle working-set trimming keeps idle CPU at `0.00%` and working set around `0.07 MB` (`~2.3 MB` private commit).
+- **2-Tier Safe Auto-Diagnosis (no blind hardware writes)**:
+  - **Tier 1 (Automatic, Read-Only)**: On launch, probes `BatteryControl` and `APGeAction.GetFunction(7)` without writing a single byte.
+    - If `BatteryControl` returns `0` or `1`, **80% / 100% charge limit enables automatically** (even on Nitro/Predator models that use a different fan controller).
+    - If `APGeAction.GetFunction(7)` returns Acer's distinctive thermal signature (`0x60000` / `0x60200` / `0x60300`), **Silent / Normal / Performance enables automatically** even on unverified models.
+    - If an endpoint is absent or returns an unknown value, that control stays safely read-only.
+  - **Tier 2 (Opt-In Round-Trip Self-Test)**: Run `AcerLight.exe self-test --confirm-write` to explicitly test writing an alternate mode, verifying readback, and restoring your original mode automatically.
+- **1-Click System Tray Menu**: Left-click or right-click the tray icon for instant flat switching (`Normal`, `Silent`, `Performance`, `Charge Limit 80%`, `Full Charge 100%`), `Copy Diagnostics`, and clean `TaskbarCreated` recovery after Explorer restarts.
+- **UAC-Free Startup & One-Shot Boot Mode (Task Scheduler)**:
+  - **Start with Windows**: Registers a `HighestAvailable` Logon Task (`AcerLight_Tray`) with battery power enabled so the tray starts silently at logon with zero UAC prompts.
+  - **Boot Mode**: Registers a `SYSTEM` one-shot task (`AcerLight_BootMode`) that waits for WMI readiness (up to 120s), applies your chosen mode once, logs the result, and exits immediately with zero resident process.
+- **Full Scriptable CLI**: `probe`, `status [--json]`, `mode get|set`, `charge get|set`, `self-test --confirm-write`, `boot-apply`, and `startup`.
+
+---
+
+## Compatibility & Testing Status
+
+| Feature | WMI Endpoint | Status |
+|---|---|---|
+| **Battery Charge Limit (80% / 100%)** | `root\WMI:BatteryControl` | Verified on **Acer Swift Go 16 OLED (`SFG16-71`)**; standard Acer WMI GUID shared widely across Swift / Aspire / TravelMate / Nitro / Predator — auto-enabled via read-only probe |
+| **Thermal Mode (`Silent / Normal / Performance`)** | `root\WMI:APGeAction` | Verified on **Acer Swift Go 16 OLED (`SFG16-71`)**; auto-enabled on other Acer laptops whose `APGeAction.GetFunction(7)` matches `0x60000 / 0x60200 / 0x60300` |
+| **Custom PWM Fan Curve / RPM** | — | **Not included** (see [Reverse Engineering Notes](docs/REVERSE_ENGINEERING.md#8-negative-results--dead-ends-why-no-arbitrary-fan-curve-is-shipped)) |
+
+> **Have another Acer laptop?** Run `.\AcerLight.exe probe | Out-Host` from an elevated PowerShell (100% read-only!) or click **Copy Diagnostics** in the tray menu and open an Issue to help expand the verified model list!
+
+---
+
+## Usage
+
+### Tray Mode
+Double-click `AcerLight.exe` (prompts once for Administrator privileges via UAC, required for `root\WMI`).  
+To launch automatically at logon without UAC prompts, check **Start with Windows** in the tray menu.
+
+### CLI Mode (Elevated PowerShell / Terminal)
+
+> **Tip**: Because `AcerLight.exe` uses the Windows GUI subsystem (so double-clicking and Task Scheduler never flash a console window), pipe to `| Out-Host` in PowerShell when you want synchronous console output.
+
+```powershell
+# Read-only hardware & WMI compatibility probe
+.\AcerLight.exe probe | Out-Host
+
+# Current status (human-readable or JSON)
+.\AcerLight.exe status | Out-Host
+.\AcerLight.exe status --json | Out-Host
+
+# Thermal mode (verified readback after write)
+.\AcerLight.exe mode get | Out-Host
+.\AcerLight.exe mode set silent | Out-Host
+.\AcerLight.exe mode set normal | Out-Host
+.\AcerLight.exe mode set performance | Out-Host
+
+# Battery charge limit (verified readback after write)
+.\AcerLight.exe charge get | Out-Host
+.\AcerLight.exe charge set 80 | Out-Host
+.\AcerLight.exe charge set 100 | Out-Host
+
+# Explicit opt-in round-trip self-test (writes alternate mode -> verifies -> restores original)
+.\AcerLight.exe self-test --confirm-write | Out-Host
+
+# Task Scheduler automation (no UAC prompts)
+.\AcerLight.exe startup tray on | Out-Host
+.\AcerLight.exe startup boot-mode normal | Out-Host
+.\AcerLight.exe startup boot-mode off | Out-Host
+```
+
+Logs are written strictly to `%LOCALAPPDATA%\AcerLight\activity.log` (or `%ProgramData%\AcerLight\boot.log` for `SYSTEM` boot tasks), never next to the `.exe`.
+
+---
+
+## Reverse Engineering Notes
+
+This repository also includes the full technical write-up of how AcerSense 5.0's Electron/MQTT/WebSocket stack, `fastprox.dll` WMI calls, `ASMSvc` named-pipe temperature telemetry, and ACPI DSDT firmware primitives were analyzed — including negative results and dead ends:
+
+- English: [docs/REVERSE_ENGINEERING.md](docs/REVERSE_ENGINEERING.md)
+- 한국어: [docs/REVERSE_ENGINEERING.ko.md](docs/REVERSE_ENGINEERING.ko.md)
+
+---
+
+## Build & Test
+
+Requires **Windows 10/11**, **Rust (MSVC toolchain)**, and **Windows 10/11 SDK** (`rc.exe` via Visual Studio Build Tools). Zero crates are downloaded.
+
+```powershell
+# Run unit + live COM/WMI ABI tests and build optimized release EXE
+.\build.ps1 -Test
+
+# Or directly with Cargo
+cargo test
+cargo build --release
+```
+
+Output: `target\release\AcerLight.exe`.
+
+---
+
+## License
+
+[MIT](LICENSE)

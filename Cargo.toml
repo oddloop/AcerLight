@@ -1,0 +1,22 @@
+[package]
+name = "acer-light"
+version = "1.0.0"
+edition = "2024"
+description = "Ultra-lightweight Pure Rust + Win32 COM/WMI replacement for AcerSense (thermal modes & 80% battery charge limit, zero crates)."
+license = "MIT"
+repository = "https://github.com/oddloop/AcerLight"
+homepage = "https://github.com/oddloop/AcerLight"
+build = "build.rs"
+
+[[bin]]
+name = "AcerLight"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
