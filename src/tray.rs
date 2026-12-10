@@ -1,5 +1,6 @@
 use std::mem::{size_of, zeroed};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::cli::format_probe_report;
 use crate::hardware::{
@@ -16,7 +17,8 @@ use crate::win32::{
     HICON, HMENU, HWND, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
     KillTimer, LPARAM, LRESULT, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, MSG, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
-    NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, POINT, PostQuitMessage,
+    NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, POINT, PostMessageW,
+    PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     Shell_NotifyIconW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
     TranslateMessage, UINT, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP,
@@ -41,6 +43,17 @@ const CMD_BOOT_SILENT: usize = 1032;
 const CMD_BOOT_PERFORMANCE: usize = 1033;
 const CMD_COPY_PROBE: usize = 1041;
 const CMD_EXIT: usize = 1099;
+
+/// Guards against modal `TrackPopupMenuEx` re-entering `tray_wnd_proc` and creating an aliased `&mut TrayApp`.
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+struct MenuOpenGuard;
+
+impl Drop for MenuOpenGuard {
+    fn drop(&mut self) {
+        MENU_OPEN.store(false, Ordering::Release);
+    }
+}
 
 struct TrayApp {
     hwnd: HWND,
@@ -149,6 +162,18 @@ impl TrayApp {
     }
 
     fn show_menu(&mut self) {
+        if MENU_OPEN
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let _guard = MenuOpenGuard;
+
+        unsafe {
+            KillTimer(self.hwnd, TIMER_IDLE_TRIM);
+        }
+
         let probe = self.refresh().clone();
         let tray_startup = is_tray_startup_enabled();
         let boot_mode = current_boot_mode_task();
@@ -318,7 +343,7 @@ impl TrayApp {
                 }
             }
             CMD_EXIT => unsafe {
-                DestroyWindow(self.hwnd);
+                PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
             },
             _ => {}
         }
@@ -423,6 +448,29 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Handle stateless messages before dereferencing `GWLP_USERDATA` so a nested modal
+    // `TrackPopupMenuEx` loop can never create an aliased `&mut TrayApp`.
+    match msg {
+        WM_TIMER => {
+            if wparam == TIMER_IDLE_TRIM {
+                unsafe { KillTimer(hwnd, TIMER_IDLE_TRIM) };
+                trim_working_set();
+            }
+            return 0;
+        }
+        WM_CLOSE => {
+            if !MENU_OPEN.load(Ordering::Acquire) {
+                unsafe { DestroyWindow(hwnd) };
+            }
+            return 0;
+        }
+        _ => {}
+    }
+
+    if MENU_OPEN.load(Ordering::Acquire) {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
     let ptr = unsafe { crate::win32::GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayApp };
     if !ptr.is_null() {
         let app = unsafe { &mut *ptr };
@@ -442,20 +490,12 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 return 0;
             }
-            WM_TIMER => {
-                if wparam == TIMER_IDLE_TRIM {
-                    unsafe { KillTimer(hwnd, TIMER_IDLE_TRIM) };
-                    trim_working_set();
-                }
-                return 0;
-            }
-            WM_CLOSE => {
-                unsafe { DestroyWindow(hwnd) };
-                return 0;
-            }
             WM_DESTROY => {
                 app.remove_tray_icon();
-                unsafe { PostQuitMessage(0) };
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    PostQuitMessage(0);
+                }
                 return 0;
             }
             _ => {}

@@ -264,7 +264,7 @@ impl SafeVariant {
             if ubound < lbound {
                 return Some(Vec::new());
             }
-            let count = (ubound - lbound + 1) as usize;
+            let count = ((ubound as i64) - (lbound as i64) + 1) as usize;
             let mut elem_vt: VARTYPE = self.raw.vt & !VT_ARRAY;
             let _ = SafeArrayGetVartype(psa, &mut elem_vt);
 
