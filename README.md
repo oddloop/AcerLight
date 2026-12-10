@@ -4,9 +4,9 @@
 
 > Unofficial open-source Windows utility for Acer laptops. Not affiliated with Acer Inc.
 
-An ultra-lightweight, standalone Windows 10/11 system tray & CLI replacement for **AcerSense / Acer Care Center / Quick Access** — controlling **80% / 100% battery charge limits** and **Silent / Normal / Performance thermal modes** directly through Windows ACPI-WMI (`root\WMI`), with **zero background sensor polling** and **zero OEM agent services**.
+A standalone Windows 10/11 system tray and CLI utility for Acer laptops. It controls **80% / 100% battery charge limits** and **Silent / Normal / Performance thermal modes** directly through Windows ACPI-WMI (`root\WMI`), without running AcerSense or its background agent services.
 
-Written in **Pure Rust + Win32 FFI + Native COM WMI** (`IWbemLocator` / `IWbemServices` / `IWbemClassObject`) with **zero external crates** and **zero runtime dependencies** (~310 KB single `.exe`, `0.07 MB` idle working set, `0.00%` idle CPU — measured live on Acer Swift Go 16 OLED).
+Written in Rust with Win32 FFI and native COM WMI (`IWbemLocator` / `IWbemServices` / `IWbemClassObject`) and no external crates (~312 KB standalone `.exe`, no runtime required).
 
 ---
 
@@ -28,8 +28,8 @@ To flip two simple switches (**80% battery charge limit** and **Silent / Normal 
 
 ## Features
 
-- **Zero-dependency native footprint**: Single **~310 KB** standalone `.exe`. Zero external Rust crates, no .NET Runtime, no Electron, no WinRing0/kernel driver hacks.
-- **Zero background polling**: Hardware state is queried strictly on demand (when opening the tray menu, clicking an action, or invoking a CLI command). Automatic Windows **EcoQoS** + idle working-set trimming keeps idle CPU at `0.00%` and working set around `0.07 MB` (`~2.3 MB` private commit).
+- **Standalone native binary**: Single ~312 KB `.exe` with no .NET Runtime, Electron, or custom kernel drivers.
+- **On-demand polling only**: Hardware state is queried only when opening the tray menu, clicking an action, or running a CLI command. Uses Windows EcoQoS and idle working-set trimming (measured at `~0.07 MB` idle working set, `~2.2 MB` private commit, `0.00%` idle CPU on Acer Swift Go 16 OLED).
 - **2-Tier Safe Auto-Diagnosis (no blind hardware writes)**:
   - **Tier 1 (Automatic, Read-Only)**: On launch, probes `BatteryControl` and `APGeAction.GetFunction(7)` without writing a single byte.
     - If `BatteryControl` returns `0` or `1`, **80% / 100% charge limit enables automatically** (even on Nitro/Predator models that use a different fan controller).

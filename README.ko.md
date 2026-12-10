@@ -4,9 +4,9 @@
 
 > Acer 노트북 사용자를 위한 비공식 오픈소스 Windows 유틸리티입니다. Acer Inc.와 무관합니다.
 
-무거운 **AcerSense / Acer Care Center / Quick Access**와 백그라운드 에이전트 서비스를 띄우지 않고, Windows ACPI-WMI(`root\WMI`)에 직접 통신해 **80% / 100% 배터리 충전 제한**과 **Silent / Normal / Performance 동작 모드**를 제어하는 초경량 Windows 10/11 트레이·CLI 유틸리티입니다.
+AcerSense, Acer Care Center, Quick Access와 백그라운드 에이전트 서비스 없이 Windows ACPI-WMI(`root\WMI`)를 직접 호출해 **80% / 100% 배터리 충전 제한**과 **Silent / Normal / Performance 동작 모드**를 제어하는 Windows 10/11 트레이·CLI 도구입니다.
 
-외부 크레이트 없이 **Pure Rust + Win32 FFI + Native COM WMI**(`IWbemLocator` / `IWbemServices` / `IWbemClassObject`)만으로 작성했으며, 별도 런타임 없이 단일 실행 파일(**~310 KB**, 백그라운드 폴링 **0%**, 유휴 CPU `0.00%`, 유휴 워킹셋 `0.07 MB` — Acer Swift Go 16 OLED 실측)로 동작합니다.
+외부 크레이트 없이 Rust와 Win32/COM WMI(`IWbemLocator` / `IWbemServices` / `IWbemClassObject`)만으로 작성한 단일 실행 파일입니다 (~312 KB, 별도 런타임 불필요).
 
 ---
 
@@ -28,8 +28,8 @@
 
 ## 주요 기능
 
-- **제로 의존성 초경량 네이티브**: 단일 **~310 KB** 실행 파일. 외부 Rust 크레이트 0개, .NET/Electron 런타임 불필요, 취약한 커널 드라이버(WinRing0 등) 미사용.
-- **백그라운드 센서 폴링 0%**: 트레이 메뉴를 열거나 명령을 실행할 때만 즉시 하드웨어 상태를 조회합니다. Windows **EcoQoS** + 유휴 워킹셋 정리가 자동 적용되어 유휴 시 CPU `0.00%`, 워킹셋 `0.07 MB`(`Private Bytes ~2.3 MB`)를 유지합니다.
+- **단일 네이티브 실행 파일**: `.NET`, `Electron`, 별도 커널 드라이버 없이 약 312 KB 단일 `.exe`로 동작합니다.
+- **온디맨드 조회**: 백그라운드 센서 폴링 없이 트레이 메뉴를 열거나 명령을 실행할 때만 상태를 읽습니다. Windows EcoQoS와 유휴 워킹셋 정리가 적용됩니다 (Acer Swift Go 16 OLED 실측: 유휴 워킹셋 `~0.07 MB`, `Private Bytes ~2.2 MB`, 유휴 CPU `0.00%`).
 - **2단계 안전 자가 진단 (임의 쓰기 0회)**:
   - **1단계 (자동·읽기 전용)**: 실행 시 하드웨어에 단 한 바이트도 쓰지 않고 `BatteryControl`과 `APGeAction.GetFunction(7)` 시그니처를 진단합니다.
     - `BatteryControl`이 `0` 또는 `1`을 반환하면 **80% / 100% 충전 제한 자동 활성화** (팬 구조가 다른 Nitro/Predator에서도 충전 제한만 단독 정상 동작).
