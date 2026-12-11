@@ -106,8 +106,12 @@ mod tests {
         diagnose, self_test_fan_roundtrip, set_charge_limit, set_thermal_mode,
     };
     use crate::scheduler::{
-        build_boot_mode_task_xml, build_tray_task_xml, parse_boot_mode_from_xml, xml_escape,
+        build_boot_mode_task_xml, build_tray_task_xml, current_boot_mode_task,
+        is_under_protected_program_files, parse_boot_mode_from_xml, task_exists,
+        verify_admin_only_write_dacl, verify_live_com_scheduler_abi_roundtrip,
+        verify_protected_executable, xml_escape,
     };
+    use crate::win32::{FOLDERID_PROGRAM_FILES, current_user_sid_string, known_folder_path};
     use crate::wmi::{ComGuard, SafeVariant, WmiConnection};
 
     struct MockBackend {
@@ -407,6 +411,68 @@ mod tests {
         assert_eq!(
             reg_in.get_u8_vec("uValue").unwrap(),
             Some(vec![1, 0, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn live_windows_task_scheduler_com_and_known_folder_apis_work() {
+        // Verify Task Scheduler 2.0 COM ABI (CoCreateInstance + Connect + GetFolder + GetTask)
+        // both when the thread already initialized STA and on a fresh MTA worker thread.
+        let _com = ComGuard::init().expect("STA COM init");
+        assert!(!task_exists("__AcerLight_NonExistent_UnitTest_Task__"));
+        let _ = current_boot_mode_task();
+
+        let worker_ok = std::thread::spawn(|| {
+            let _mta = ComGuard::init_mta().expect("MTA COM init");
+            !task_exists("__AcerLight_NonExistent_UnitTest_Task_MTA__")
+        })
+        .join()
+        .expect("MTA worker thread");
+        assert!(worker_ok);
+
+        // Verify OS-authoritative Program Files lookup & current user SID string.
+        let pf = known_folder_path(&FOLDERID_PROGRAM_FILES).expect("FOLDERID_ProgramFiles");
+        assert!(pf.is_dir());
+        let sid = current_user_sid_string().expect("current_user_sid_string");
+        assert!(sid.starts_with("S-1-5-"));
+
+        // Verify live IRegisteredTask::get_Xml + ITaskFolder::RegisterTask/DeleteTask ABI.
+        verify_live_com_scheduler_abi_roundtrip().expect("COM Task Scheduler ABI roundtrip");
+    }
+
+    #[test]
+    fn sec01_path_and_dacl_validation_enforces_program_files_and_admin_only_write() {
+        let pf = known_folder_path(&FOLDERID_PROGRAM_FILES).expect("Program Files");
+        verify_admin_only_write_dacl(&pf).expect("Program Files root must pass admin-only ACL check");
+
+        let cmd_exe = std::path::Path::new(r"C:\Windows\System32\cmd.exe");
+        verify_admin_only_write_dacl(cmd_exe)
+            .expect("System32\\cmd.exe must pass admin-only ACL check");
+        // System32 is not under Program Files -> must be rejected by verify_protected_executable
+        assert!(!is_under_protected_program_files(cmd_exe));
+        assert!(verify_protected_executable(cmd_exe).is_err());
+
+        // UNC path must always be rejected
+        let unc = std::path::Path::new(r"\\localhost\C$\Program Files\AcerLight\AcerLight.exe");
+        assert!(!is_under_protected_program_files(unc));
+        assert!(verify_protected_executable(unc).is_err());
+
+        // User-writable %TEMP% file must fail BOTH Program Files and admin-only ACL checks
+        let tmp_file = std::env::temp_dir().join(format!(
+            "acerlight_sec01_test_{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_file, b"test").expect("create temp test file");
+        let dacl_res = verify_admin_only_write_dacl(&tmp_file);
+        let prot_res = verify_protected_executable(&tmp_file);
+        let _ = std::fs::remove_file(&tmp_file);
+        assert!(
+            dacl_res.is_err(),
+            "User-writable temp file must fail admin-only ACL validation"
+        );
+        assert!(
+            prot_res.is_err(),
+            "Temp file must fail protected executable validation"
         );
     }
 

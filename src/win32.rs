@@ -153,14 +153,60 @@ pub const STD_OUTPUT_HANDLE: DWORD = (-11i32) as DWORD;
 pub const STD_ERROR_HANDLE: DWORD = (-12i32) as DWORD;
 pub const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
 
-// Token elevation
+// Token queries
 pub const TOKEN_QUERY: DWORD = 0x0008;
+pub const TOKEN_USER_CLASS: DWORD = 1;
 pub const TOKEN_ELEVATION_CLASS: DWORD = 20;
 
 // EcoQoS
 pub const PROCESS_POWER_THROTTLING_CURRENT_VERSION: DWORD = 1;
 pub const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: DWORD = 0x1;
 pub const PROCESS_INFORMATION_POWER_THROTTLING: i32 = 4;
+
+// Task Scheduler 2.0 COM constants
+pub const TASK_CREATE_OR_UPDATE: LONG = 6;
+pub const TASK_LOGON_INTERACTIVE_TOKEN: LONG = 3;
+pub const TASK_LOGON_SERVICE_ACCOUNT: LONG = 5;
+
+// File attributes / MoveFileEx
+pub const INVALID_FILE_ATTRIBUTES: DWORD = 0xFFFF_FFFF;
+pub const FILE_ATTRIBUTE_REPARSE_POINT: DWORD = 0x0000_0400;
+pub const MOVEFILE_REPLACE_EXISTING: DWORD = 0x0000_0001;
+pub const MOVEFILE_WRITE_THROUGH: DWORD = 0x0000_0008;
+
+// Security / ACL constants (verified against Windows SDK 10.0.22621.0)
+pub const SE_FILE_OBJECT: DWORD = 1;
+pub const OWNER_SECURITY_INFORMATION: DWORD = 0x0000_0001;
+pub const DACL_SECURITY_INFORMATION: DWORD = 0x0000_0004;
+pub const PROTECTED_DACL_SECURITY_INFORMATION: DWORD = 0x8000_0000;
+pub const SDDL_REVISION_1: DWORD = 1;
+pub const ACL_SIZE_INFORMATION_CLASS: DWORD = 2;
+pub const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+pub const INHERIT_ONLY_ACE: u8 = 0x08;
+pub const WIN_CREATOR_OWNER_SID: i32 = 3;
+pub const WIN_LOCAL_SYSTEM_SID: i32 = 22;
+pub const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
+
+pub const FILE_WRITE_DATA: DWORD = 0x0000_0002;
+pub const FILE_APPEND_DATA: DWORD = 0x0000_0004;
+pub const FILE_WRITE_EA: DWORD = 0x0000_0010;
+pub const FILE_DELETE_CHILD: DWORD = 0x0000_0040;
+pub const FILE_WRITE_ATTRIBUTES: DWORD = 0x0000_0100;
+pub const DELETE_RIGHT: DWORD = 0x0001_0000;
+pub const WRITE_DAC: DWORD = 0x0004_0000;
+pub const WRITE_OWNER: DWORD = 0x0008_0000;
+pub const GENERIC_WRITE: DWORD = 0x4000_0000;
+pub const GENERIC_ALL: DWORD = 0x1000_0000;
+pub const DANGEROUS_WRITE_MASK: DWORD = FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_DELETE_CHILD
+    | FILE_WRITE_ATTRIBUTES
+    | DELETE_RIGHT
+    | WRITE_DAC
+    | WRITE_OWNER
+    | GENERIC_WRITE
+    | GENERIC_ALL;
 
 // Common Controls
 pub const ICC_STANDARD_CLASSES: DWORD = 0x0000_4000;
@@ -188,6 +234,38 @@ pub const IID_IWBEM_LOCATOR: GUID = GUID {
     data2: 0x737f,
     data3: 0x11cf,
     data4: [0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24],
+};
+
+// {0f87369f-a4e5-4cfc-bd3e-73e6154572dd}
+pub const CLSID_TASK_SCHEDULER: GUID = GUID {
+    data1: 0x0f87_369f,
+    data2: 0xa4e5,
+    data3: 0x4cfc,
+    data4: [0xbd, 0x3e, 0x73, 0xe6, 0x15, 0x45, 0x72, 0xdd],
+};
+
+// {2faba4c7-4da9-4013-9697-20cc3fd40f85}
+pub const IID_ITASK_SERVICE: GUID = GUID {
+    data1: 0x2fab_a4c7,
+    data2: 0x4da9,
+    data3: 0x4013,
+    data4: [0x96, 0x97, 0x20, 0xcc, 0x3f, 0xd4, 0x0f, 0x85],
+};
+
+// {905e63b6-c1bf-494e-b29c-65b732d3d21a} (FOLDERID_ProgramFiles)
+pub const FOLDERID_PROGRAM_FILES: GUID = GUID {
+    data1: 0x905e_63b6,
+    data2: 0xc1bf,
+    data3: 0x494e,
+    data4: [0xb2, 0x9c, 0x65, 0xb7, 0x32, 0xd3, 0xd2, 0x1a],
+};
+
+// {7c5a40ef-a0fb-4bfc-874a-c0f2e0b9fa8e} (FOLDERID_ProgramFilesX86)
+pub const FOLDERID_PROGRAM_FILES_X86: GUID = GUID {
+    data1: 0x7c5a_40ef,
+    data2: 0xa0fb,
+    data3: 0x4bfc,
+    data4: [0x87, 0x4a, 0xc0, 0xf2, 0xe0, 0xb9, 0xfa, 0x8e],
 };
 
 #[repr(C)]
@@ -404,6 +482,126 @@ pub struct IWbemClassObjectVtbl {
     ) -> HRESULT,
 }
 
+// ---- Task Scheduler 2.0 COM Interfaces (verified directly against Windows SDK 10.0.22621.0 taskschd.h) ----
+
+#[repr(C)]
+pub struct ITaskService {
+    pub vtbl: *const ITaskServiceVtbl,
+}
+
+#[repr(C)]
+pub struct ITaskServiceVtbl {
+    pub QueryInterface: unsafe extern "system" fn(*mut ITaskService, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub AddRef: unsafe extern "system" fn(*mut ITaskService) -> ULONG,
+    pub Release: unsafe extern "system" fn(*mut ITaskService) -> ULONG,
+    pub GetTypeInfoCount: *const c_void,
+    pub GetTypeInfo: *const c_void,
+    pub GetIDsOfNames: *const c_void,
+    pub Invoke: *const c_void,
+    pub GetFolder: unsafe extern "system" fn(*mut ITaskService, BSTR, *mut *mut ITaskFolder) -> HRESULT,
+    pub GetRunningTasks: *const c_void,
+    pub NewTask: *const c_void,
+    pub Connect: unsafe extern "system" fn(
+        *mut ITaskService,
+        VARIANT, // serverName
+        VARIANT, // user
+        VARIANT, // domain
+        VARIANT, // password
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct ITaskFolder {
+    pub vtbl: *const ITaskFolderVtbl,
+}
+
+#[repr(C)]
+pub struct ITaskFolderVtbl {
+    pub QueryInterface: unsafe extern "system" fn(*mut ITaskFolder, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub AddRef: unsafe extern "system" fn(*mut ITaskFolder) -> ULONG,
+    pub Release: unsafe extern "system" fn(*mut ITaskFolder) -> ULONG,
+    pub GetTypeInfoCount: *const c_void,
+    pub GetTypeInfo: *const c_void,
+    pub GetIDsOfNames: *const c_void,
+    pub Invoke: *const c_void,
+    pub get_Name: *const c_void,
+    pub get_Path: *const c_void,
+    pub GetFolder: *const c_void,
+    pub GetFolders: *const c_void,
+    pub CreateFolder: *const c_void,
+    pub DeleteFolder: *const c_void,
+    pub GetTask: unsafe extern "system" fn(*mut ITaskFolder, BSTR, *mut *mut IRegisteredTask) -> HRESULT,
+    pub GetTasks: *const c_void,
+    pub DeleteTask: unsafe extern "system" fn(*mut ITaskFolder, BSTR, LONG) -> HRESULT,
+    pub RegisterTask: unsafe extern "system" fn(
+        *mut ITaskFolder,
+        BSTR,                    // path
+        BSTR,                    // xmlText
+        LONG,                    // flags
+        VARIANT,                 // userId
+        VARIANT,                 // password
+        LONG,                    // logonType
+        VARIANT,                 // sddl
+        *mut *mut IRegisteredTask,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct IRegisteredTask {
+    pub vtbl: *const IRegisteredTaskVtbl,
+}
+
+#[repr(C)]
+pub struct IRegisteredTaskVtbl {
+    pub QueryInterface: unsafe extern "system" fn(*mut IRegisteredTask, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub AddRef: unsafe extern "system" fn(*mut IRegisteredTask) -> ULONG,
+    pub Release: unsafe extern "system" fn(*mut IRegisteredTask) -> ULONG,
+    pub GetTypeInfoCount: *const c_void,
+    pub GetTypeInfo: *const c_void,
+    pub GetIDsOfNames: *const c_void,
+    pub Invoke: *const c_void,
+    pub get_Name: *const c_void,
+    pub get_Path: *const c_void,
+    pub get_State: *const c_void,
+    pub get_Enabled: *const c_void,
+    pub put_Enabled: *const c_void,
+    pub Run: *const c_void,
+    pub RunEx: *const c_void,
+    pub GetInstances: *const c_void,
+    pub get_LastRunTime: *const c_void,
+    pub get_LastTaskResult: *const c_void,
+    pub get_NumberOfMissedRuns: *const c_void,
+    pub get_NextRunTime: *const c_void,
+    pub get_Definition: *const c_void,
+    pub get_Xml: unsafe extern "system" fn(*mut IRegisteredTask, *mut BSTR) -> HRESULT,
+}
+
+// ---- Security / ACL Structs ----
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ACL_SIZE_INFORMATION {
+    pub AceCount: DWORD,
+    pub AclBytesInUse: DWORD,
+    pub AclBytesFree: DWORD,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ACE_HEADER {
+    pub AceType: u8,
+    pub AceFlags: u8,
+    pub AceSize: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ACCESS_ALLOWED_ACE {
+    pub Header: ACE_HEADER,
+    pub Mask: DWORD,
+    pub SidStart: DWORD,
+}
+
 // ---- Standard Win32 Structs ----
 
 #[repr(C)]
@@ -478,6 +676,17 @@ pub struct TOKEN_ELEVATION {
 }
 
 #[repr(C)]
+pub struct SID_AND_ATTRIBUTES {
+    pub Sid: *mut c_void,
+    pub Attributes: DWORD,
+}
+
+#[repr(C)]
+pub struct TOKEN_USER {
+    pub User: SID_AND_ATTRIBUTES,
+}
+
+#[repr(C)]
 pub struct PROCESS_POWER_THROTTLING_STATE {
     pub Version: DWORD,
     pub ControlMask: DWORD,
@@ -509,6 +718,13 @@ unsafe extern "system" {
     pub fn GlobalLock(hMem: HANDLE) -> *mut c_void;
     pub fn GlobalUnlock(hMem: HANDLE) -> BOOL;
     pub fn GlobalFree(hMem: HANDLE) -> HANDLE;
+    pub fn LocalFree(hMem: HANDLE) -> HANDLE;
+    pub fn GetFileAttributesW(lpFileName: *const u16) -> DWORD;
+    pub fn MoveFileExW(
+        lpExistingFileName: *const u16,
+        lpNewFileName: *const u16,
+        dwFlags: DWORD,
+    ) -> BOOL;
     pub fn AttachConsole(dwProcessId: DWORD) -> BOOL;
     pub fn GetStdHandle(nStdHandle: DWORD) -> HANDLE;
     pub fn GetConsoleMode(hConsoleHandle: HANDLE, lpMode: *mut DWORD) -> BOOL;
@@ -538,6 +754,58 @@ unsafe extern "system" {
         TokenInformationLength: DWORD,
         ReturnLength: *mut DWORD,
     ) -> BOOL;
+    pub fn GetNamedSecurityInfoW(
+        pObjectName: *const u16,
+        ObjectType: DWORD,
+        SecurityInfo: DWORD,
+        ppsidOwner: *mut *mut c_void,
+        ppsidGroup: *mut *mut c_void,
+        ppDacl: *mut *mut c_void,
+        ppSacl: *mut *mut c_void,
+        ppSecurityDescriptor: *mut *mut c_void,
+    ) -> DWORD;
+    pub fn SetNamedSecurityInfoW(
+        pObjectName: *mut u16,
+        ObjectType: DWORD,
+        SecurityInfo: DWORD,
+        psidOwner: *mut c_void,
+        psidGroup: *mut c_void,
+        pDacl: *mut c_void,
+        pSacl: *mut c_void,
+    ) -> DWORD;
+    pub fn GetSecurityDescriptorDacl(
+        pSecurityDescriptor: *mut c_void,
+        lpbDaclPresent: *mut BOOL,
+        pDacl: *mut *mut c_void,
+        lpbDaclDefaulted: *mut BOOL,
+    ) -> BOOL;
+    pub fn GetSecurityDescriptorOwner(
+        pSecurityDescriptor: *mut c_void,
+        pOwner: *mut *mut c_void,
+        lpbOwnerDefaulted: *mut BOOL,
+    ) -> BOOL;
+    pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        StringSecurityDescriptor: *const u16,
+        StringSDRevision: DWORD,
+        SecurityDescriptor: *mut *mut c_void,
+        SecurityDescriptorSize: *mut ULONG,
+    ) -> BOOL;
+    pub fn GetAclInformation(
+        pAcl: *mut c_void,
+        pAclInformation: *mut c_void,
+        nAclInformationLength: DWORD,
+        dwAclInformationClass: DWORD,
+    ) -> BOOL;
+    pub fn GetAce(pAcl: *mut c_void, dwAceIndex: DWORD, pAce: *mut *mut c_void) -> BOOL;
+    pub fn CreateWellKnownSid(
+        WellKnownSidType: i32,
+        DomainSid: *mut c_void,
+        pSid: *mut c_void,
+        cbSid: *mut DWORD,
+    ) -> BOOL;
+    pub fn ConvertStringSidToSidW(StringSid: *const u16, Sid: *mut *mut c_void) -> BOOL;
+    pub fn ConvertSidToStringSidW(Sid: *mut c_void, StringSid: *mut *mut u16) -> BOOL;
+    pub fn EqualSid(pSid1: *mut c_void, pSid2: *mut c_void) -> BOOL;
 }
 
 #[link(name = "ole32")]
@@ -572,6 +840,7 @@ unsafe extern "system" {
         pAuthInfo: *mut c_void,
         dwCapabilities: DWORD,
     ) -> HRESULT;
+    pub fn CoTaskMemFree(pv: *mut c_void);
 }
 
 #[link(name = "oleaut32")]
@@ -662,6 +931,12 @@ unsafe extern "system" {
         lpDirectory: *const u16,
         nShowCmd: i32,
     ) -> HINSTANCE;
+    pub fn SHGetKnownFolderPath(
+        rfid: *const GUID,
+        dwFlags: DWORD,
+        hToken: HANDLE,
+        ppszPath: *mut *mut u16,
+    ) -> HRESULT;
 }
 
 #[link(name = "comctl32")]
@@ -703,6 +978,69 @@ pub fn is_elevated() -> bool {
         );
         CloseHandle(token);
         ok != 0 && elev.TokenIsElevated != 0
+    }
+}
+
+pub fn known_folder_path(folder_id: &GUID) -> Option<std::path::PathBuf> {
+    unsafe {
+        let mut raw: *mut u16 = ptr::null_mut();
+        let hr = SHGetKnownFolderPath(folder_id, 0, ptr::null_mut(), &mut raw);
+        if hr < 0 || raw.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(raw, len));
+        CoTaskMemFree(raw.cast());
+        if s.is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(s))
+        }
+    }
+}
+
+pub fn current_user_sid_string() -> Option<String> {
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut needed: DWORD = 0;
+        GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        if user.User.Sid.is_null() {
+            return None;
+        }
+        let mut raw_str: *mut u16 = ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut raw_str) == 0 || raw_str.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *raw_str.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(raw_str, len));
+        LocalFree(raw_str.cast());
+        if s.is_empty() { None } else { Some(s) }
     }
 }
 

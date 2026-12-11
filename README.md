@@ -6,7 +6,7 @@
 
 A standalone Windows 10/11 system tray and CLI utility for Acer laptops. It controls **80% / 100% battery charge limits** and **Silent / Normal / Performance thermal modes** directly through Windows ACPI-WMI (`root\WMI`), without running AcerSense or its background agent services.
 
-Written in Rust with Win32 FFI and native COM WMI (`IWbemLocator` / `IWbemServices` / `IWbemClassObject`) and no external crates (~312 KB standalone `.exe`, no runtime required).
+Written in Rust with Win32 FFI and native COM (`IWbemLocator` / `IWbemServices` / `ITaskService`) and no external crates (~286 KB standalone `.exe`, no runtime required).
 
 ---
 
@@ -28,8 +28,8 @@ To flip two simple switches (**80% battery charge limit** and **Silent / Normal 
 
 ## Features
 
-- **Standalone native binary**: Single ~312 KB `.exe` with no .NET Runtime, Electron, or custom kernel drivers.
-- **On-demand polling only**: Hardware state is queried only when opening the tray menu, clicking an action, or running a CLI command. Uses Windows EcoQoS and idle working-set trimming (measured at `~0.07 MB` idle working set, `~2.2 MB` private commit, `0.00%` idle CPU on Acer Swift Go 16 OLED).
+- **Standalone native binary**: Single ~286 KB `.exe` with no .NET Runtime, Electron, or custom kernel drivers.
+- **On-demand non-blocking queries**: Hardware state is queried off the UI thread on short-lived worker threads only when opening the tray menu, clicking an action, or running a CLI command, so slow WMI/firmware responses do not freeze the tray UI. Uses Windows EcoQoS and idle working-set trimming (measured at `~0.07 MB` idle working set, `~2.2 MB` private commit, `0.00%` idle CPU on Acer Swift Go 16 OLED).
 - **2-Tier Safe Auto-Diagnosis (no blind hardware writes)**:
   - **Tier 1 (Automatic, Read-Only)**: On launch, probes `BatteryControl` and `APGeAction.GetFunction(7)` without writing a single byte.
     - If `BatteryControl` returns `0` or `1`, **80% / 100% charge limit enables automatically** (even on Nitro/Predator models that use a different fan controller).
@@ -37,9 +37,11 @@ To flip two simple switches (**80% battery charge limit** and **Silent / Normal 
     - If an endpoint is absent or returns an unknown value, that control stays safely read-only.
   - **Tier 2 (Opt-In Round-Trip Self-Test)**: Run `AcerLight.exe self-test --confirm-write` to explicitly test writing an alternate mode, verifying readback, and restoring your original mode automatically.
 - **1-Click System Tray Menu**: Left-click or right-click the tray icon for instant flat switching (`Normal`, `Silent`, `Performance`, `Charge Limit 80%`, `Full Charge 100%`), `Copy Diagnostics`, and clean `TaskbarCreated` recovery after Explorer restarts.
-- **UAC-Free Startup & One-Shot Boot Mode (Task Scheduler)**:
+- **UAC-Free Startup & One-Shot Boot Mode (Task Scheduler COM API)**:
+  - Registers tasks directly through the Windows Task Scheduler 2.0 COM interface (`ITaskService` / `ITaskFolder`) in memory, with no `schtasks.exe` subprocesses or temporary XML files.
+  - Verifies admin-only ownership, write ACLs, and non-reparse paths under `Program Files` before registering privileged tasks. When enabled from a portable user-writable folder (such as `Downloads` or `Desktop`), AcerLight automatically stages a locked-down copy under `%ProgramFiles%\AcerLight\AcerLight.exe` first.
   - **Start with Windows**: Registers a `HighestAvailable` Logon Task (`AcerLight_Tray`) with battery power enabled so the tray starts silently at logon with zero UAC prompts.
-  - **Boot Mode**: Registers a `SYSTEM` one-shot task (`AcerLight_BootMode`) that waits for WMI readiness (up to 120s), applies your chosen mode once, logs the result, and exits immediately with zero resident process.
+  - **Boot Mode**: Registers a `SYSTEM` one-shot task (`AcerLight_BootMode`) with per-attempt WMI timeouts inside the `--wait` deadline (default 120s), applies your chosen mode once, logs the result, and exits immediately with no resident process.
 - **Full Scriptable CLI**: `probe`, `status [--json]`, `mode get|set`, `charge get|set`, `self-test --confirm-write`, `boot-apply`, and `startup`.
 
 ---

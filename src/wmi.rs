@@ -4,17 +4,17 @@ use std::ptr;
 
 use crate::win32::{
     BSTR, CIM_UINT32, CIM_UINT64, CIMTYPE, CLSCTX_INPROC_SERVER, CLSID_WBEM_LOCATOR,
-    COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoInitializeSecurity,
-    CoSetProxyBlanket, CoUninitialize, EOAC_NONE, HRESULT, IEnumWbemClassObject,
-    IID_IWBEM_LOCATOR, IWbemClassObject, IWbemLocator, IWbemServices, RPC_C_AUTHN_LEVEL_CALL,
-    RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, RPC_C_IMP_LEVEL_IMPERSONATE,
-    RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK, SAFEARRAY, SafeArrayAccessData,
-    SafeArrayCreateVector, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
-    SafeArrayGetVartype, SafeArrayUnaccessData, SysAllocString, SysFreeString, SysStringLen,
-    ULONG, VARIANT, VARTYPE, VT_ARRAY, VT_BSTR, VT_EMPTY, VT_I1, VT_I2, VT_I4, VT_I8, VT_NULL,
-    VT_UI1, VT_UI2, VT_UI4, VT_UI8, VariantClear, VariantInit, WBEM_E_ACCESS_DENIED,
-    WBEM_E_INVALID_CLASS, WBEM_E_NOT_FOUND, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
-    WBEM_INFINITE, WBEM_S_NO_ERROR, format_hresult, to_wide,
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize, EOAC_NONE, HRESULT,
+    IEnumWbemClassObject, IID_IWBEM_LOCATOR, IWbemClassObject, IWbemLocator, IWbemServices,
+    RPC_C_AUTHN_LEVEL_CALL, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE,
+    RPC_C_IMP_LEVEL_IMPERSONATE, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK, SAFEARRAY,
+    SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayGetLBound,
+    SafeArrayGetUBound, SafeArrayGetVartype, SafeArrayUnaccessData, SysAllocString, SysFreeString,
+    SysStringLen, ULONG, VARIANT, VARTYPE, VT_ARRAY, VT_BSTR, VT_EMPTY, VT_I1, VT_I2, VT_I4,
+    VT_I8, VT_NULL, VT_UI1, VT_UI2, VT_UI4, VT_UI8, VariantClear, VariantInit,
+    WBEM_E_ACCESS_DENIED, WBEM_E_INVALID_CLASS, WBEM_E_NOT_FOUND, WBEM_FLAG_FORWARD_ONLY,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE, WBEM_S_NO_ERROR, format_hresult, to_wide,
 };
 
 #[derive(Debug, Clone)]
@@ -56,7 +56,15 @@ pub struct ComGuard {
 
 impl ComGuard {
     pub fn init() -> Result<Self, WmiError> {
-        let hr = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+        Self::init_with_flags(COINIT_APARTMENTTHREADED)
+    }
+
+    pub fn init_mta() -> Result<Self, WmiError> {
+        Self::init_with_flags(COINIT_MULTITHREADED)
+    }
+
+    fn init_with_flags(flags: u32) -> Result<Self, WmiError> {
+        let hr = unsafe { CoInitializeEx(ptr::null_mut(), flags) };
         let should_uninit = if hr == S_OK || hr == S_FALSE {
             true
         } else if hr == RPC_E_CHANGED_MODE {

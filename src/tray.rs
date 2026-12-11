@@ -1,6 +1,9 @@
 use std::mem::{size_of, zeroed};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use crate::cli::format_probe_report;
 use crate::hardware::{
@@ -18,18 +21,22 @@ use crate::win32::{
     KillTimer, LPARAM, LRESULT, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, MSG, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
     NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, POINT, PostMessageW,
-    PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    Shell_NotifyIconW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    TranslateMessage, UINT, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WPARAM, WS_EX_TOOLWINDOW, WS_POPUP,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, Shell_NotifyIconW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, TranslateMessage, UINT, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+    WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WPARAM, WS_EX_TOOLWINDOW, WS_POPUP,
     copy_text_to_clipboard, copy_wide_into, is_elevated, load_app_icon, set_eco_qos, to_wide,
     trim_working_set,
 };
+use crate::wmi::ComGuard;
 
 const WM_APP_TRAY: UINT = WM_APP + 1;
+const WM_APP_DRAIN: UINT = WM_APP + 2;
+
 const TIMER_IDLE_TRIM: usize = 1;
 const IDLE_TRIM_MS: u32 = 5_000;
+/// Maximum time the UI thread waits for a live WMI refresh before opening the menu with cached data.
+const MENU_PROBE_FAST_WAIT_MS: u64 = 250;
 
 const CMD_MODE_NORMAL: usize = 1001;
 const CMD_MODE_SILENT: usize = 1002;
@@ -55,12 +62,59 @@ impl Drop for MenuOpenGuard {
     }
 }
 
+#[derive(Clone)]
+struct TraySnapshot {
+    probe: HardwareProbe,
+    tray_startup: bool,
+    boot_mode: Option<ThermalMode>,
+}
+
+struct ActionOutcome {
+    title: String,
+    message: String,
+    is_error: bool,
+    clipboard_text: Option<String>,
+    snapshot: Option<TraySnapshot>,
+}
+
+#[derive(Default)]
+struct AsyncMailbox {
+    probe: Option<(u64, TraySnapshot)>,
+    action: Option<ActionOutcome>,
+}
+
+fn mailbox() -> &'static Mutex<AsyncMailbox> {
+    static BOX: OnceLock<Mutex<AsyncMailbox>> = OnceLock::new();
+    BOX.get_or_init(|| Mutex::new(AsyncMailbox::default()))
+}
+
+fn collect_snapshot_worker() -> TraySnapshot {
+    let _com = ComGuard::init_mta();
+    let probe = diagnose(&WmiAcerBackend);
+    let tray_startup = is_tray_startup_enabled();
+    let boot_mode = current_boot_mode_task();
+    TraySnapshot {
+        probe,
+        tray_startup,
+        boot_mode,
+    }
+}
+
+fn notify_ui_drain(hwnd_raw: usize) {
+    unsafe {
+        PostMessageW(hwnd_raw as HWND, WM_APP_DRAIN, 0, 0);
+    }
+}
+
 struct TrayApp {
     hwnd: HWND,
     icon: HICON,
     activate_msg: UINT,
     taskbar_created_msg: UINT,
-    last_probe: Option<HardwareProbe>,
+    last_snapshot: Option<TraySnapshot>,
+    probe_gen: u64,
+    probe_in_flight: bool,
+    action_in_flight: bool,
 }
 
 impl TrayApp {
@@ -70,7 +124,10 @@ impl TrayApp {
             icon: load_app_icon(true),
             activate_msg,
             taskbar_created_msg,
-            last_probe: None,
+            last_snapshot: None,
+            probe_gen: 0,
+            probe_in_flight: false,
+            action_in_flight: false,
         }
     }
 
@@ -133,9 +190,10 @@ impl TrayApp {
     }
 
     fn tooltip_text(&self) -> String {
-        let Some(ref p) = self.last_probe else {
+        let Some(ref snap) = self.last_snapshot else {
             return "AcerLight".to_string();
         };
+        let p = &snap.probe;
         let mut parts = vec!["AcerLight".to_string()];
         if let Some(m) = p.fan.current_mode() {
             parts.push(m.display_name().to_string());
@@ -153,12 +211,59 @@ impl TrayApp {
         s
     }
 
-    fn refresh(&mut self) -> &HardwareProbe {
-        let probe = diagnose(&WmiAcerBackend);
-        self.last_probe = Some(probe);
-        self.update_tray_tip();
-        self.schedule_idle_trim();
-        self.last_probe.as_ref().unwrap()
+    fn spawn_probe_async(&mut self, notify_tx: Option<mpsc::Sender<TraySnapshot>>) {
+        if self.probe_in_flight {
+            return;
+        }
+        self.probe_gen = self.probe_gen.wrapping_add(1);
+        let generation = self.probe_gen;
+        self.probe_in_flight = true;
+        let hwnd_raw = self.hwnd as usize;
+        thread::spawn(move || {
+            let snap = collect_snapshot_worker();
+            if let Ok(mut mb) = mailbox().lock() {
+                mb.probe = Some((generation, snap.clone()));
+            }
+            if let Some(tx) = notify_tx {
+                let _ = tx.send(snap);
+            }
+            notify_ui_drain(hwnd_raw);
+        });
+    }
+
+    fn drain_async_results(&mut self) {
+        let (probe, action) = if let Ok(mut mb) = mailbox().lock() {
+            (mb.probe.take(), mb.action.take())
+        } else {
+            (None, None)
+        };
+
+        if let Some((generation, snap)) = probe
+            && generation == self.probe_gen
+        {
+            self.probe_in_flight = false;
+            self.last_snapshot = Some(snap);
+            self.update_tray_tip();
+            self.schedule_idle_trim();
+        }
+
+        if let Some(outcome) = action {
+            self.action_in_flight = false;
+            if let Some(snap) = outcome.snapshot {
+                self.last_snapshot = Some(snap);
+                self.update_tray_tip();
+            }
+            if let Some(text) = outcome.clipboard_text {
+                if copy_text_to_clipboard(&text) {
+                    self.show_balloon(&outcome.title, &outcome.message, false);
+                } else {
+                    self.show_balloon("AcerLight Error", "Failed to copy diagnostics to clipboard.", true);
+                }
+            } else {
+                self.show_balloon(&outcome.title, &outcome.message, outcome.is_error);
+            }
+            self.schedule_idle_trim();
+        }
     }
 
     fn show_menu(&mut self) {
@@ -174,9 +279,28 @@ impl TrayApp {
             KillTimer(self.hwnd, TIMER_IDLE_TRIM);
         }
 
-        let probe = self.refresh().clone();
-        let tray_startup = is_tray_startup_enabled();
-        let boot_mode = current_boot_mode_task();
+        // First drain any background update that already completed.
+        self.drain_async_results();
+
+        // Launch a short-lived WMI probe and wait briefly (<=250ms) so healthy systems always get
+        // live status without ever blocking the UI if WMI or firmware stalls.
+        if !self.probe_in_flight && !self.action_in_flight {
+            let (tx, rx) = mpsc::channel();
+            self.spawn_probe_async(Some(tx));
+            if let Ok(fresh) = rx.recv_timeout(Duration::from_millis(MENU_PROBE_FAST_WAIT_MS)) {
+                self.last_snapshot = Some(fresh);
+                self.probe_in_flight = false;
+                if let Ok(mut mb) = mailbox().lock()
+                    && mb.probe.as_ref().is_some_and(|(g, _)| *g == self.probe_gen)
+                {
+                    mb.probe = None;
+                }
+                self.update_tray_tip();
+            }
+        }
+
+        let snap = self.last_snapshot.clone();
+        let busy = self.action_in_flight;
 
         unsafe {
             let menu = CreatePopupMenu();
@@ -184,102 +308,138 @@ impl TrayApp {
                 return;
             }
 
-            // Status header (non-interactive summary line)
-            let header = build_header_line(&probe);
-            append_item(menu, MF_STRING | MF_GRAYED | MF_DISABLED, 0, &header);
-            append_sep(menu);
+            if let Some(ref s) = snap {
+                let mut header = build_header_line(&s.probe);
+                if self.probe_in_flight {
+                    header.push_str("  ·  Updating...");
+                }
+                append_item(menu, MF_STRING | MF_GRAYED | MF_DISABLED, 0, &header);
+                append_sep(menu);
 
-            // Thermal Mode (flat 1-click items, zero clutter)
-            if probe.fan.is_writable_auto() {
-                let cur = probe.fan.current_mode();
-                append_check(
+                // Thermal Mode (flat 1-click items, zero clutter)
+                if s.probe.fan.is_writable_auto() {
+                    let cur = s.probe.fan.current_mode();
+                    append_check_enabled(
+                        menu,
+                        CMD_MODE_NORMAL,
+                        "Normal",
+                        cur == Some(ThermalMode::Normal),
+                        !busy,
+                    );
+                    append_check_enabled(
+                        menu,
+                        CMD_MODE_SILENT,
+                        "Silent",
+                        cur == Some(ThermalMode::Silent),
+                        !busy,
+                    );
+                    append_check_enabled(
+                        menu,
+                        CMD_MODE_PERFORMANCE,
+                        "Performance",
+                        cur == Some(ThermalMode::Performance),
+                        !busy,
+                    );
+                } else {
+                    let msg = format!("Thermal Mode · {}", s.probe.fan.short_status());
+                    append_item(menu, MF_STRING | MF_GRAYED | MF_DISABLED, 0, &msg);
+                }
+
+                append_sep(menu);
+
+                // Battery Charge Limit (flat 1-click items, zero clutter)
+                if s.probe.charge.is_writable_auto() {
+                    let cur = s.probe.charge.current_limit();
+                    append_check_enabled(
+                        menu,
+                        CMD_CHARGE_80,
+                        "Charge Limit 80%",
+                        cur == Some(ChargeLimit::Limit80),
+                        !busy,
+                    );
+                    append_check_enabled(
+                        menu,
+                        CMD_CHARGE_100,
+                        "Full Charge 100%",
+                        cur == Some(ChargeLimit::Full100),
+                        !busy,
+                    );
+                } else {
+                    let msg = format!("Charge Limit · {}", s.probe.charge.short_status());
+                    append_item(menu, MF_STRING | MF_GRAYED | MF_DISABLED, 0, &msg);
+                }
+
+                append_sep(menu);
+
+                // Startup & Boot automation
+                append_check_enabled(
                     menu,
-                    CMD_MODE_NORMAL,
-                    "Normal",
-                    cur == Some(ThermalMode::Normal),
-                );
-                append_check(
-                    menu,
-                    CMD_MODE_SILENT,
-                    "Silent",
-                    cur == Some(ThermalMode::Silent),
-                );
-                append_check(
-                    menu,
-                    CMD_MODE_PERFORMANCE,
-                    "Performance",
-                    cur == Some(ThermalMode::Performance),
-                );
-            } else {
-                let msg = format!("Thermal Mode · {}", probe.fan.short_status());
-                append_item(menu, MF_STRING | MF_GRAYED | MF_DISABLED, 0, &msg);
-            }
-
-            append_sep(menu);
-
-            // Battery Charge Limit (flat 1-click items, zero clutter)
-            if probe.charge.is_writable_auto() {
-                let cur = probe.charge.current_limit();
-                append_check(
-                    menu,
-                    CMD_CHARGE_80,
-                    "Charge Limit 80%",
-                    cur == Some(ChargeLimit::Limit80),
-                );
-                append_check(
-                    menu,
-                    CMD_CHARGE_100,
-                    "Full Charge 100%",
-                    cur == Some(ChargeLimit::Full100),
-                );
-            } else {
-                let msg = format!("Charge Limit · {}", probe.charge.short_status());
-                append_item(menu, MF_STRING | MF_GRAYED | MF_DISABLED, 0, &msg);
-            }
-
-            append_sep(menu);
-
-            // Startup & Boot automation
-            append_check(menu, CMD_STARTUP_TRAY, "Start with Windows", tray_startup);
-
-            let boot_sub = CreatePopupMenu();
-            if !boot_sub.is_null() {
-                append_check(boot_sub, CMD_BOOT_OFF, "Off", boot_mode.is_none());
-                append_check(
-                    boot_sub,
-                    CMD_BOOT_NORMAL,
-                    "Normal",
-                    boot_mode == Some(ThermalMode::Normal),
-                );
-                append_check(
-                    boot_sub,
-                    CMD_BOOT_SILENT,
-                    "Silent",
-                    boot_mode == Some(ThermalMode::Silent),
-                );
-                append_check(
-                    boot_sub,
-                    CMD_BOOT_PERFORMANCE,
-                    "Performance",
-                    boot_mode == Some(ThermalMode::Performance),
+                    CMD_STARTUP_TRAY,
+                    "Start with Windows",
+                    s.tray_startup,
+                    !busy,
                 );
 
-                let boot_label = match boot_mode {
-                    Some(m) => format!("Boot Mode · {m}"),
-                    None => "Boot Mode".to_string(),
-                };
-                let label_w = to_wide(&boot_label);
-                let flags = MF_POPUP
-                    | if probe.fan.is_writable_auto() || boot_mode.is_some() {
-                        0
-                    } else {
-                        MF_GRAYED
+                let boot_sub = CreatePopupMenu();
+                if !boot_sub.is_null() {
+                    append_check_enabled(
+                        boot_sub,
+                        CMD_BOOT_OFF,
+                        "Off",
+                        s.boot_mode.is_none(),
+                        !busy,
+                    );
+                    append_check_enabled(
+                        boot_sub,
+                        CMD_BOOT_NORMAL,
+                        "Normal",
+                        s.boot_mode == Some(ThermalMode::Normal),
+                        !busy,
+                    );
+                    append_check_enabled(
+                        boot_sub,
+                        CMD_BOOT_SILENT,
+                        "Silent",
+                        s.boot_mode == Some(ThermalMode::Silent),
+                        !busy,
+                    );
+                    append_check_enabled(
+                        boot_sub,
+                        CMD_BOOT_PERFORMANCE,
+                        "Performance",
+                        s.boot_mode == Some(ThermalMode::Performance),
+                        !busy,
+                    );
+
+                    let boot_label = match s.boot_mode {
+                        Some(m) => format!("Boot Mode · {m}"),
+                        None => "Boot Mode".to_string(),
                     };
-                AppendMenuW(menu, flags, boot_sub as usize, label_w.as_ptr());
+                    let label_w = to_wide(&boot_label);
+                    let flags = MF_POPUP
+                        | if !busy && (s.probe.fan.is_writable_auto() || s.boot_mode.is_some()) {
+                            0
+                        } else {
+                            MF_GRAYED
+                        };
+                    AppendMenuW(menu, flags, boot_sub as usize, label_w.as_ptr());
+                }
+            } else {
+                append_item(
+                    menu,
+                    MF_STRING | MF_GRAYED | MF_DISABLED,
+                    0,
+                    "Reading hardware status...",
+                );
             }
 
             append_sep(menu);
-            append_item(menu, MF_STRING, CMD_COPY_PROBE, "Copy Diagnostics");
+            append_item(
+                menu,
+                MF_STRING | if busy { MF_GRAYED } else { 0 },
+                CMD_COPY_PROBE,
+                "Copy Diagnostics",
+            );
             append_item(menu, MF_STRING, CMD_EXIT, "Exit");
 
             let mut pt = POINT::default();
@@ -298,8 +458,28 @@ impl TrayApp {
             if cmd != 0 {
                 self.handle_command(cmd);
             }
+            self.drain_async_results();
             self.schedule_idle_trim();
         }
+    }
+
+    fn spawn_action_worker<F>(&mut self, work: F)
+    where
+        F: FnOnce() -> ActionOutcome + Send + 'static,
+    {
+        if self.action_in_flight {
+            return;
+        }
+        self.action_in_flight = true;
+        let hwnd_raw = self.hwnd as usize;
+        thread::spawn(move || {
+            let _com = ComGuard::init_mta();
+            let outcome = work();
+            if let Ok(mut mb) = mailbox().lock() {
+                mb.action = Some(outcome);
+            }
+            notify_ui_drain(hwnd_raw);
+        });
     }
 
     fn handle_command(&mut self, cmd: usize) {
@@ -310,37 +490,63 @@ impl TrayApp {
             CMD_CHARGE_80 => self.apply_charge(ChargeLimit::Limit80),
             CMD_CHARGE_100 => self.apply_charge(ChargeLimit::Full100),
             CMD_STARTUP_TRAY => {
-                let next = !is_tray_startup_enabled();
-                match set_tray_startup(next) {
-                    Ok(()) => {
+                let next = !self
+                    .last_snapshot
+                    .as_ref()
+                    .map(|s| s.tray_startup)
+                    .unwrap_or(false);
+                self.spawn_action_worker(move || match set_tray_startup(next) {
+                    Ok(staged) => {
                         let msg = if next {
-                            "Enabled Start with Windows."
+                            match staged {
+                                Some(r) if r.staged_copy => format!(
+                                    "Enabled Start with Windows using protected copy at {}.",
+                                    r.executable_path.display()
+                                ),
+                                _ => "Enabled Start with Windows.".to_string(),
+                            }
                         } else {
-                            "Disabled Start with Windows."
+                            "Disabled Start with Windows.".to_string()
                         };
-                        log_activity(false, msg);
-                        self.show_balloon("AcerLight", msg, false);
+                        log_activity(false, &msg);
+                        let snap = collect_snapshot_worker();
+                        ActionOutcome {
+                            title: "AcerLight".to_string(),
+                            message: msg,
+                            is_error: false,
+                            clipboard_text: None,
+                            snapshot: Some(snap),
+                        }
                     }
                     Err(e) => {
                         log_activity(false, &format!("Startup toggle error: {e}"));
-                        self.show_balloon("AcerLight Error", &e, true);
+                        ActionOutcome {
+                            title: "AcerLight Error".to_string(),
+                            message: e,
+                            is_error: true,
+                            clipboard_text: None,
+                            snapshot: None,
+                        }
                     }
-                }
+                });
             }
             CMD_BOOT_OFF => self.apply_boot_task(None),
             CMD_BOOT_NORMAL => self.apply_boot_task(Some(ThermalMode::Normal)),
             CMD_BOOT_SILENT => self.apply_boot_task(Some(ThermalMode::Silent)),
             CMD_BOOT_PERFORMANCE => self.apply_boot_task(Some(ThermalMode::Performance)),
             CMD_COPY_PROBE => {
-                let probe = self.refresh().clone();
-                let report = format_probe_report(&probe, is_elevated());
-                if copy_text_to_clipboard(&report) {
-                    self.show_balloon(
-                        "AcerLight",
-                        "Hardware diagnostics copied to clipboard.",
-                        false,
-                    );
-                }
+                let elevated = is_elevated();
+                self.spawn_action_worker(move || {
+                    let snap = collect_snapshot_worker();
+                    let report = format_probe_report(&snap.probe, elevated);
+                    ActionOutcome {
+                        title: "AcerLight".to_string(),
+                        message: "Hardware diagnostics copied to clipboard.".to_string(),
+                        is_error: false,
+                        clipboard_text: Some(report),
+                        snapshot: Some(snap),
+                    }
+                });
             }
             CMD_EXIT => unsafe {
                 PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
@@ -350,50 +556,91 @@ impl TrayApp {
     }
 
     fn apply_mode(&mut self, mode: ThermalMode) {
-        match set_thermal_mode(&WmiAcerBackend, mode, false) {
+        self.spawn_action_worker(move || match set_thermal_mode(&WmiAcerBackend, mode, false) {
             Ok(confirmed) => {
-                self.refresh();
                 let msg = format!("Thermal mode -> {confirmed}");
                 log_activity(false, &msg);
-                self.show_balloon("AcerLight", &msg, false);
+                let snap = collect_snapshot_worker();
+                ActionOutcome {
+                    title: "AcerLight".to_string(),
+                    message: msg,
+                    is_error: false,
+                    clipboard_text: None,
+                    snapshot: Some(snap),
+                }
             }
             Err(e) => {
                 log_activity(false, &format!("Mode error: {e}"));
-                self.show_balloon("AcerLight Error", &e, true);
+                ActionOutcome {
+                    title: "AcerLight Error".to_string(),
+                    message: e,
+                    is_error: true,
+                    clipboard_text: None,
+                    snapshot: None,
+                }
             }
-        }
+        });
     }
 
     fn apply_charge(&mut self, limit: ChargeLimit) {
-        match set_charge_limit(&WmiAcerBackend, limit, false) {
+        self.spawn_action_worker(move || match set_charge_limit(&WmiAcerBackend, limit, false) {
             Ok(confirmed) => {
-                self.refresh();
                 let msg = format!("Charge limit -> {confirmed}");
                 log_activity(false, &msg);
-                self.show_balloon("AcerLight", &msg, false);
+                let snap = collect_snapshot_worker();
+                ActionOutcome {
+                    title: "AcerLight".to_string(),
+                    message: msg,
+                    is_error: false,
+                    clipboard_text: None,
+                    snapshot: Some(snap),
+                }
             }
             Err(e) => {
                 log_activity(false, &format!("Charge error: {e}"));
-                self.show_balloon("AcerLight Error", &e, true);
+                ActionOutcome {
+                    title: "AcerLight Error".to_string(),
+                    message: e,
+                    is_error: true,
+                    clipboard_text: None,
+                    snapshot: None,
+                }
             }
-        }
+        });
     }
 
     fn apply_boot_task(&mut self, mode: Option<ThermalMode>) {
-        match set_boot_mode_task(mode) {
-            Ok(()) => {
-                let msg = match mode {
-                    Some(m) => format!("Boot/logon task set to apply {m} once at startup."),
-                    None => "Removed boot thermal mode task.".to_string(),
+        self.spawn_action_worker(move || match set_boot_mode_task(mode) {
+            Ok(staged) => {
+                let msg = match (mode, staged) {
+                    (Some(m), Some(r)) if r.staged_copy => format!(
+                        "Boot mode set to {m} using protected copy at {}.",
+                        r.executable_path.display()
+                    ),
+                    (Some(m), _) => format!("Boot mode set to {m}."),
+                    (None, _) => "Removed boot thermal mode task.".to_string(),
                 };
                 log_activity(false, &msg);
-                self.show_balloon("AcerLight", &msg, false);
+                let snap = collect_snapshot_worker();
+                ActionOutcome {
+                    title: "AcerLight".to_string(),
+                    message: msg,
+                    is_error: false,
+                    clipboard_text: None,
+                    snapshot: Some(snap),
+                }
             }
             Err(e) => {
                 log_activity(false, &format!("Boot task error: {e}"));
-                self.show_balloon("AcerLight Error", &e, true);
+                ActionOutcome {
+                    title: "AcerLight Error".to_string(),
+                    message: e,
+                    is_error: true,
+                    clipboard_text: None,
+                    snapshot: None,
+                }
             }
-        }
+        });
     }
 }
 
@@ -429,8 +676,11 @@ unsafe fn append_item(menu: HMENU, flags: UINT, id: usize, text: &str) {
     }
 }
 
-unsafe fn append_check(menu: HMENU, id: usize, text: &str, checked: bool) {
-    let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+unsafe fn append_check_enabled(menu: HMENU, id: usize, text: &str, checked: bool, enabled: bool) {
+    let mut flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+    if !enabled {
+        flags |= MF_GRAYED;
+    }
     unsafe {
         append_item(menu, flags, id, text);
     }
@@ -488,6 +738,10 @@ unsafe extern "system" fn tray_wnd_proc(
                 if evt == WM_LBUTTONUP || evt == WM_RBUTTONUP || evt == WM_CONTEXTMENU {
                     app.show_menu();
                 }
+                return 0;
+            }
+            WM_APP_DRAIN => {
+                app.drain_async_results();
                 return 0;
             }
             WM_DESTROY => {
@@ -566,10 +820,10 @@ pub fn run_tray(activate_msg: UINT) -> i32 {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *app as *mut TrayApp) as isize);
     }
 
-    // Initial read-only diagnosis (zero hardware writes, zero background polling)
-    app.refresh();
+    // Register tray icon immediately, then run initial read-only diagnosis off the UI thread.
     app.add_tray_icon();
-    log_activity(false, "AcerLight tray started (zero background polling).");
+    app.spawn_probe_async(None);
+    log_activity(false, "AcerLight tray started (on-demand async WMI, zero polling).");
 
     let mut msg = MSG::default();
     unsafe {

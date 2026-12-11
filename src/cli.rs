@@ -1,14 +1,17 @@
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::hardware::{
-    AcerBackend, ChargeLimit, HardwareProbe, ThermalMode, diagnose, self_test_fan_roundtrip,
-    set_charge_limit, set_thermal_mode,
+    AcerBackend, ChargeLimit, HardwareProbe, ThermalMode, WmiAcerBackend, diagnose,
+    self_test_fan_roundtrip, set_charge_limit, set_thermal_mode,
 };
 use crate::scheduler::{
     current_boot_mode_task, is_tray_startup_enabled, log_activity, set_boot_mode_task,
     set_tray_startup,
 };
 use crate::win32::{emit_stderr, emit_stdout, is_elevated};
+use crate::wmi::ComGuard;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -215,7 +218,7 @@ pub fn run_cli(args: &[String], backend: &dyn AcerBackend) -> i32 {
         "mode" | "fan" => handle_mode(&args[1..], backend),
         "charge" | "battery" => handle_charge(&args[1..], backend),
         "self-test" => handle_self_test(&args[1..], backend),
-        "boot-apply" => handle_boot_apply(&args[1..], backend),
+        "boot-apply" => handle_boot_apply(&args[1..]),
         "startup" => handle_startup(&args[1..]),
         _ => {
             emit_stderr(&format!(
@@ -398,7 +401,7 @@ To proceed explicitly, run from an elevated terminal:\r\n\
     }
 }
 
-fn handle_boot_apply(args: &[String], backend: &dyn AcerBackend) -> i32 {
+fn handle_boot_apply(args: &[String]) -> i32 {
     let Some(mode_arg) = args.first() else {
         emit_stderr("Usage: AcerLight boot-apply <silent|normal|performance> [--wait <sec>] [--force]\r\n");
         return 2;
@@ -416,7 +419,7 @@ fn handle_boot_apply(args: &[String], backend: &dyn AcerBackend) -> i32 {
             && let Some(val) = args.get(i + 1)
             && let Ok(parsed) = val.parse::<u64>()
         {
-            wait_secs = parsed.min(600);
+            wait_secs = parsed.clamp(1, 600);
         }
     }
 
@@ -428,22 +431,59 @@ fn handle_boot_apply(args: &[String], backend: &dyn AcerBackend) -> i32 {
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let mut attempts = 0u32;
     loop {
+        let now = Instant::now();
+        if now >= deadline {
+            let msg = format!(
+                "boot-apply timed out after {attempts} attempt(s) (budget {wait_secs}s)."
+            );
+            log_activity(true, &msg);
+            emit_stderr(&format!("{msg}\r\n"));
+            return 1;
+        }
         attempts += 1;
-        match set_thermal_mode(backend, mode, force) {
-            Ok(confirmed) => {
+        let attempt_budget = deadline.saturating_duration_since(now).min(Duration::from_secs(15));
+
+        // Execute each WMI attempt on a short-lived worker thread so a stalled WMI/firmware call
+        // can never hang past the `--wait` deadline.
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let res = match ComGuard::init_mta() {
+                Ok(_com) => set_thermal_mode(&WmiAcerBackend, mode, force),
+                Err(e) => Err(format!("COM init failed: {e}")),
+            };
+            let _ = tx.send(res);
+        });
+
+        match rx.recv_timeout(attempt_budget) {
+            Ok(Ok(confirmed)) => {
                 let msg = format!("boot-apply ok: mode={confirmed} after {attempts} attempt(s)");
                 log_activity(true, &msg);
                 emit_stdout(&format!("{msg}\r\n"));
                 return 0;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 if Instant::now() >= deadline {
                     let msg = format!("boot-apply failed after {attempts} attempt(s): {e}");
                     log_activity(true, &msg);
                     emit_stderr(&format!("{msg}\r\n"));
                     return 1;
                 }
-                backend.sleep_ms(2_000);
+                let sleep_for = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(2));
+                if !sleep_for.is_zero() {
+                    thread::sleep(sleep_for);
+                }
+            }
+            Err(_) => {
+                if Instant::now() >= deadline {
+                    let msg = format!(
+                        "boot-apply timed out while waiting for WMI after {attempts} attempt(s) (budget {wait_secs}s)."
+                    );
+                    log_activity(true, &msg);
+                    emit_stderr(&format!("{msg}\r\n"));
+                    return 1;
+                }
             }
         }
     }
@@ -479,8 +519,17 @@ fn handle_startup(args: &[String]) -> i32 {
                     return 1;
                 }
                 match set_tray_startup(true) {
-                    Ok(()) => {
-                        emit_stdout("Enabled AcerLight tray startup (Task Scheduler, no UAC).\r\n");
+                    Ok(staged) => {
+                        if let Some(r) = staged
+                            && r.staged_copy
+                        {
+                            emit_stdout(&format!(
+                                "Staged protected copy at {} and enabled AcerLight tray startup.\r\n",
+                                r.executable_path.display()
+                            ));
+                        } else {
+                            emit_stdout("Enabled AcerLight tray startup.\r\n");
+                        }
                         0
                     }
                     Err(e) => {
@@ -494,7 +543,7 @@ fn handle_startup(args: &[String]) -> i32 {
                     return 1;
                 }
                 match set_tray_startup(false) {
-                    Ok(()) => {
+                    Ok(_) => {
                         emit_stdout("Disabled AcerLight tray startup.\r\n");
                         0
                     }
@@ -523,7 +572,7 @@ fn handle_startup(args: &[String]) -> i32 {
                     return 1;
                 }
                 match set_boot_mode_task(None) {
-                    Ok(()) => {
+                    Ok(_) => {
                         emit_stdout("Disabled boot thermal mode task.\r\n");
                         0
                     }
@@ -542,10 +591,19 @@ fn handle_startup(args: &[String]) -> i32 {
                     return 1;
                 }
                 match set_boot_mode_task(Some(mode)) {
-                    Ok(()) => {
-                        emit_stdout(&format!(
-                            "Registered SYSTEM boot/logon task to apply {mode} once on startup.\r\n"
-                        ));
+                    Ok(staged) => {
+                        if let Some(r) = staged
+                            && r.staged_copy
+                        {
+                            emit_stdout(&format!(
+                                "Staged protected copy at {} and registered SYSTEM boot/logon task for {mode}.\r\n",
+                                r.executable_path.display()
+                            ));
+                        } else {
+                            emit_stdout(&format!(
+                                "Registered SYSTEM boot/logon task to apply {mode} once on startup.\r\n"
+                            ));
+                        }
                         0
                     }
                     Err(e) => {

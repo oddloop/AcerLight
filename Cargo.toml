@@ -1,8 +1,8 @@
 [package]
 name = "acer-light"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
-description = "Ultra-lightweight Pure Rust + Win32 COM/WMI replacement for AcerSense (thermal modes & 80% battery charge limit, zero crates)."
+description = "Windows system tray and CLI utility for Acer laptop thermal modes and 80% battery charge limit via Direct WMI."
 license = "MIT"
 repository = "https://github.com/oddloop/AcerLight"
 homepage = "https://github.com/oddloop/AcerLight"
