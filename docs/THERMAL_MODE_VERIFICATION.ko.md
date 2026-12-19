@@ -260,3 +260,48 @@ APGeAction.SetFunction(uiInput: uint64)
 .\tools\Read-SwiftPolicy.ps1  # 이 기기 전용, Intel IPF GET만 사용. 실전력/RPM 측정 아님
 .\AcerLight.exe fan release | Out-Host  # 필요 시: 모드는 유지하고 LM만 해제
 ```
+
+---
+
+## 8. 12월 20일 추가 검증: 최대 팬속·전력 한도 천장 및 USB-C PD 실측
+
+두 개의 독립 검증(ACPI/EC/레지스터 추적 및 Intel IPF/DPTF·지속 방열·USB-C PD 검증)으로 `SFG16-71` V1.14의 물리 천장과 추가 전력 해제 실효성을 확인했다. 모든 임시 측정 드라이버·설정은 실험 후 원복했다.
+
+### 8.1 최대 팬속과 수동 100% 고정 경로 부재
+
+- `Performance + LM=1` 고부하에서 양쪽 팬(`C1FR`/`G1FR`)은 자동 제어 상단인 **`8,000 / 8,000 RPM`**까지 도달했다(부하 약 40~42초 차 동시 도달).
+- ACPI 23개 테이블(`DSDT`/`SSDF`/`SSDH`)·`AcerQAAgent` 1.4.38/1.4.50·`GDDV` 정적 분석 및 `EsifExecutePrimitive` 전수 조회 결과, 임의 시점에 100% PWM을 고정하는 안전한 경로는 확인되지 않았다:
+  - `DSDT`의 `DUTY`는 EC 팬 PWM이 아니라 Intel `CCLK`(SystemIO `0x1810`) CPU 클럭 스로틀링 필드다.
+  - `FANG`/`FANW`는 AML 전체에서 정의 1회뿐이며 안전한 인덱스·범위·자동 복귀 규격이 없다.
+  - `AcerQAAgent`의 `GetFanControlCapability`(`0x107`/`0x307`)는 `DustDefender` 경로이며 이 기기에서는 bits 31:24 = `0`(미지원)이다.
+  - `GDDV`의 `pwm100` 테이블은 미사용 Intel 레퍼런스 분기(`PLID=0x1B`, `H_EC.TFN1` 미존재)에만 들어 있으며, `EsifExecutePrimitive` 팬 GET/SET(`84~87`)은 7개 인스턴스 모두 `0x964`(`ESIF_E_PRIMITIVE_NOT_FOUND_IN_DSP`)를 반환했다.
+
+### 8.2 전력 한도 계층 (`MSR` vs `MMIO` vs `IPF` vs `LM=0`)
+
+- `MSR 0x610`, `MCHBAR+0x59A0`(`45/82 W`, `Tau 56 s`), `MSR 0x601`(`PL4 = 155 W`), `MSR 0x1A2`(`TCC = 0/8°C`), cTDP(`45/35/65 W`) 모두 하드웨어 잠금 해제(`LOCK = 0`) 상태다.
+- Intel PUNIT은 `min(MSR, MMIO)`를 적용한다. `EsifExecutePrimitive SET_RAPL_POWER_LIMIT(130/0)`은 `rc=0`으로 수락되지만 **`MSR 0x610`만 기록하고 `MCHBAR+0x59A0`(`45 W`)는 변경하지 않는다.** 따라서 드라이버리스 WMI SET이나 MSR 단독 상향(`50~60 W`)으로는 장기 45 W 벽을 넘을 수 없다(반면 `MSR < MMIO` 하향인 `20~35 W`는 즉시 반영).
+- Windows 11 25H2에서 Intel DTT 정책 엔진은 `ipfsvc`/`dptftcs` 서비스가 아니라 **`WUDFHost.exe` UMDF2 드라이버 호스트**(`ipf_umdf2.dll`, `dptf.dll` 및 4개 정책 DLL)에서 실행된다. 두 Windows 서비스를 중지해도 모드 전환 시 `MCHBAR+0x59A0`과 `TCC` 갱신이 그대로 동작한다.
+- `0x64F` 하위 16비트 양성 대조(`MSR PL1 20 W` 하향 → `0400`, `MSR PL2 32/38 W` 대조 → `0800`, `ipfsvc` 중지 대조): `LM=0`의 35 W 캡은 `ipfsvc`와 무관하게 동작하는 별도 **PL2 계열 플랫폼 상한(`0x64F` bit 11)**임을 확인했다.
+
+### 8.3 지속 부하·열저항 천장 실측 (`Performance + LM=1`, 12T)
+
+| 조건 (`Performance + LM=1`, AC) | 소비전력 (`PKG`) | `EffMHz` | `C1FR / G1FR` RPM | `TCPU / EC` °C | `0x64F` 하위 | 비고 |
+|---|---:|---:|---:|---:|---|---|
+| 일반 12T 부스트 (`30~42s`) | **`50.15 W`** | **`4,209`** | **`8,000 / 7,910`** | `92.7 / 93.4` | `1000` (Turbo Max) | 올코어 터보 100% (`P 4.5 / E 3.4 GHz`), 열 스로틀 0 |
+| 일반 12T 평형 (`44~55s`, Tau 소진 후) | **`44.88 W`** | **`4,079`** | **`7,982 / 7,947`** | **`89.2 / 90.5`** | `0400` (`PKG_PL1`) | 최대 터보의 **96.9%**, 열 스로틀 0 (`SEN3 57°C`) |
+| 대조: `Normal + LM=1` (`16~30s`) | `44.73 W` | `4,016` | `5,793 / 4,781` | `91.7 / 92.0` | `0002` (TCC 92°C) | 낮은 팬속·`TCC=92°C`로 열 스로틀 발생 |
+| 진성 256-bit AVX2 FMA 12T (`0~7s`) | **`67.12 W`** | `4,102` | 상승 중 | **`100 / 100`** | `0002` (TjMax) | PL2(`82 W`) 버스트 실재 확인, 수 초 만에 100°C 도달 |
+
+- `GDDV`의 `IH6ST_Performance_H45`는 `PL1MIN = PL1MAX = 45 W`로 정의되어 있어 `SEN3`가 올라가도 DPTF가 `PL1`을 45 W 아래로 낮추지 않는다.
+- `8,000 / 8,000 RPM` 열포화 기준 열저항은 $R_{\text{th,die-SEN3}} \approx 0.718\ ^\circ\text{C/W}$, 외기 25°C 기준 $R_{\text{th,amb}} \approx 1.431\ ^\circ\text{C/W}$로 **지속 방열 한계가 약 `49 W`(@95°C) / `52~54 W`(@100°C)**다. 이미 `45 W`에서 최대 올코어 클럭의 96.9%가 나오므로, 커널 MMIO 쓰기로 45 W를 초과 해제하는 기능은 실익 대비 발열·보안 리스크가 커서 `AcerLight`에 도입하지 않는다.
+
+### 8.4 USB-C PD 케이블 A/B 검증 (60 W vs 100 W) 및 EC 배터리 텔레메트리 특성
+
+동일한 100 W PD 충전기 단독 포트에서 `BatteryControl`을 임시 `100%`로 열어 고속충전(`+26~27 W`)을 유도한 채 `Performance + LM=1` 12T(`~49 W`) 부하를 인가해 케이블별 차이를 확인했다.
+
+| 연결 조건 (`BatteryControl=100%` 임시) | 유휴 충전 (`BPC0`) | `~49 W` 부하 중 `BPC0` | 부하 중 `BPV0` | `UcmCx ChargingState` | 판정 |
+|---|---:|---:|---:|---:|---|
+| 기존 케이블 (3A/E-Marker 불량 추정) | `+26.2 ~ +27.3 W` | **`-0.73 ~ -1.88 W` (방전)** | `12,874 → 12,227 mV` | `3` (`SlowCharging`) | 벽면 유입 `~60–65 W` 한계 (`67 W` AVX2 시 `-15.5 W` 방전) |
+| **USB4 5A E-Marker 케이블** | `+26.0 ~ +26.9 W` | **`+24.90 ~ +25.82 W` (동시 충전)** | **`12,876 → 12,888 mV`** | `0` (해소) | 벽면 유입 **`~90 W`+**, 풀로드 중 배터리 방전 0 |
+
+- **EC 배터리 텔레메트리 오표시 확인 (`DSDT BAT1._BST`)**: AC 연결 중 벽면 입력 부족으로 하이브리드 방전(`EC BAC0 < 0`)이 일어나도 Acer EC V1.14는 `BST0`를 `0x02(Charging)`로 유지하고 `_BST`가 `abs(BAC0)`를 반환한다. 이로 인해 Windows `root\WMI:BatteryStatus`가 배터리 방전을 양수 `ChargeRate`로 오표시한다. 또한 `EC 0x04 ADAP = 4`는 60 W와 100 W 협상 양쪽에서 동일하게 관측되었다.
