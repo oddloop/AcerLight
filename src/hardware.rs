@@ -14,6 +14,12 @@ pub const APGE_READ_NORMAL: u64 = 0x0006_0000;
 pub const APGE_READ_SILENT: u64 = 0x0006_0200;
 pub const APGE_READ_PERFORMANCE: u64 = 0x0006_0300;
 
+// WMID3 SetFunction(1), as in AcerQAAgent::SetLaunchManager and Linux
+// acer-wmi.c. LE: function 01, device defaults FF FF FF FF (unchanged),
+// app status, mask 01 (only Launch Manager), reserved 00. NOT a mode ID.
+const APGE_LAUNCH_MANAGER_ON: u64 = 0x0001_01FF_FFFF_FF01;
+const APGE_LAUNCH_MANAGER_OFF: u64 = 0x0001_00FF_FFFF_FF01;
+
 /// Models where `APGeAction` and `BatteryControl` have been directly verified on hardware.
 const VERIFIED_MODELS: &[&str] = &["SFG16-71"];
 
@@ -314,6 +320,16 @@ pub struct HardwareProbe {
     pub has_generic_method: bool,
 }
 
+impl HardwareProbe {
+    // A matching mode signature alone does not qualify a machine for function 1.
+    pub fn supports_launch_manager_fix(&self) -> bool {
+        self.identity.manufacturer.eq_ignore_ascii_case("Acer")
+            && self.identity.model.eq_ignore_ascii_case("Swift SFG16-71")
+            && self.identity.bios_version.eq_ignore_ascii_case("V1.14")
+            && self.fan.is_writable_auto()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SelfTestReport {
     pub original_raw: u64,
@@ -334,6 +350,7 @@ pub trait AcerBackend {
     fn wmi_class_present(&self, class_name: &str) -> bool;
     fn read_apge_raw(&self) -> Result<u64, BackendError>;
     fn write_apge_raw(&self, input: u64) -> Result<u64, BackendError>;
+    fn qa_agent_active(&self) -> Result<bool, String>;
     fn read_battery_health_byte(&self) -> Result<u8, BackendError>;
     fn write_battery_health_byte(&self, status: u8) -> Result<(), BackendError>;
 
@@ -373,7 +390,7 @@ pub fn diagnose(backend: &dyn AcerBackend) -> HardwareProbe {
                     raw,
                     verified_model: identity.is_verified_model(),
                 }
-            } else if (raw & 0xFFFF_00FF) == 0x0006_0000 {
+            } else if (raw & !0xFF00_u64) == APGE_READ_NORMAL {
                 FanCapability::UnrecognizedSignature { raw }
             } else {
                 FanCapability::Unsupported {
@@ -423,14 +440,12 @@ pub fn set_thermal_mode(
     mode: ThermalMode,
     force: bool,
 ) -> Result<ThermalMode, String> {
-    if !force {
-        let probe = diagnose(backend);
-        if !probe.fan.is_writable_auto() {
-            return Err(format!(
-                "Thermal mode control is disabled on this machine ({}). Run `AcerLight probe` for details, or pass `--force` / run `AcerLight self-test --confirm-write` to test explicitly.",
-                probe.fan.summary()
-            ));
-        }
+    let probe = diagnose(backend);
+    if !force && !probe.fan.is_writable_auto() {
+        return Err(format!(
+            "Thermal mode control is disabled on this machine ({}). Run `AcerLight probe` for details.",
+            probe.fan.summary()
+        ));
     }
 
     let out = backend
@@ -442,6 +457,20 @@ pub fn set_thermal_mode(
         ));
     }
 
+    verify_mode(backend, mode)?;
+
+    // Mode readback and Intel policy can be correct while the EC uses the
+    // wrong fan table. See docs/THERMAL_MODE_VERIFICATION.ko.md. Register
+    // only after a successful explicit write, including same-mode requests.
+    if probe.supports_launch_manager_fix() && probe.power.ac_online == Some(true) {
+        set_launch_manager(backend, true)
+            .map_err(|e| format!("{mode} was set, but fan mapping was not confirmed: {e}"))?;
+        verify_mode(backend, mode)?;
+    }
+    Ok(mode)
+}
+
+fn verify_mode(backend: &dyn AcerBackend, mode: ThermalMode) -> Result<(), String> {
     backend.sleep_ms(150);
 
     let readback = backend
@@ -454,7 +483,36 @@ pub fn set_thermal_mode(
         ));
     }
 
-    Ok(mode)
+    Ok(())
+}
+
+fn set_launch_manager(backend: &dyn AcerBackend, active: bool) -> Result<(), String> {
+    let input = if active {
+        APGE_LAUNCH_MANAGER_ON
+    } else {
+        APGE_LAUNCH_MANAGER_OFF
+    };
+    let rc = backend
+        .write_apge_raw(input)
+        .map_err(|e| format!("Launch Manager SetFunction failed: {e}"))?;
+    if rc != 0 {
+        return Err(format!("Firmware rejected Launch Manager (uiOutput=0x{rc:X})."));
+    }
+    Ok(())
+}
+
+/// Explicitly relinquish the firmware flag; do not change the thermal selector.
+pub fn release_fan_mapping(backend: &dyn AcerBackend) -> Result<(), String> {
+    let probe = diagnose(backend);
+    if !probe.supports_launch_manager_fix() {
+        return Err("Fan mapping release requires Swift SFG16-71 V1.14 and a known mode.".into());
+    }
+    if backend.qa_agent_active()? {
+        return Err("AcerQAAgentSvis is active; leave Launch Manager to Acer.".into());
+    }
+    let mode = probe.fan.current_mode().ok_or("Unknown thermal mode.")?;
+    set_launch_manager(backend, false)?;
+    verify_mode(backend, mode)
 }
 
 pub fn set_charge_limit(
@@ -500,9 +558,13 @@ pub fn self_test_fan_roundtrip(backend: &dyn AcerBackend) -> Result<SelfTestRepo
         .read_apge_raw()
         .map_err(|e| format!("Cannot read baseline APGeAction.GetFunction(7): {e}"))?;
 
-    let original_mode = ThermalMode::from_readback(original_raw);
+    // An accepted but unadvertised selector (e.g. 0x01) need not restore the
+    // Intel policy. Only test from a mode we can restore on both paths.
+    let original_mode = ThermalMode::from_readback(original_raw).ok_or_else(|| {
+        format!("Cannot safely restore APGeAction state 0x{original_raw:08X}; no test write made.")
+    })?;
     let tested_mode = match original_mode {
-        Some(ThermalMode::Silent) => ThermalMode::Normal,
+        ThermalMode::Silent => ThermalMode::Normal,
         _ => ThermalMode::Silent,
     };
 
@@ -545,22 +607,14 @@ pub fn self_test_fan_roundtrip(backend: &dyn AcerBackend) -> Result<SelfTestRepo
         }
     };
 
-    // Always restore original state (prefer exact original mode; fallback to Normal if unrecognized)
-    let restore_input = if let Some(orig) = original_mode {
-        orig.write_input()
-    } else if (original_raw & 0xFFFF_00FF) == 0x0006_0000 {
-        let nibble = (original_raw >> 8) & 0xFF;
-        (nibble << 16) | (APGE_READ_INPUT as u64)
-    } else {
-        ThermalMode::Normal.write_input()
-    };
+    let restore_input = original_mode.write_input();
 
     let (restored_raw, restored_ok) = match backend.write_apge_raw(restore_input) {
         Ok(0) => {
             backend.sleep_ms(150);
             match backend.read_apge_raw() {
                 Ok(rb) => {
-                    let ok = rb == original_raw || (original_mode.is_none() && rb == APGE_READ_NORMAL);
+                    let ok = rb == original_raw;
                     notes.push(format!(
                         "Restored state with 0x{restore_input:08X} -> readback 0x{rb:08X}."
                     ));
@@ -610,6 +664,17 @@ impl WmiAcerBackend {
 }
 
 impl AcerBackend for WmiAcerBackend {
+    fn qa_agent_active(&self) -> Result<bool, String> {
+        WmiConnection::connect(r"\\.\root\CIMV2")
+            .and_then(|conn| {
+                conn.query_first(
+                    "SELECT Name FROM Win32_Service WHERE Name='AcerQAAgentSvis' AND State <> 'Stopped'",
+                )
+            })
+            .map(|row| row.is_some())
+            .map_err(|e| format!("Cannot check AcerQAAgentSvis: {e}"))
+    }
+
     fn read_identity(&self) -> Result<SystemIdentity, String> {
         let conn = WmiConnection::connect(r"\\.\root\CIMV2").map_err(|e| e.to_string())?;
         let mut manufacturer = "Unknown".to_string();
@@ -687,12 +752,10 @@ impl AcerBackend for WmiAcerBackend {
             })
             .map_err(Self::map_wmi_err)?;
 
-        if let Some(obj) = out
-            && let Ok(Some(val)) = obj.get_u64("uiOutput")
-        {
-            return Ok(val);
-        }
-        Ok(0)
+        out.ok_or_else(|| BackendError::Other("APGeAction.SetFunction returned no output".into()))?
+            .get_u64("uiOutput")
+            .map_err(Self::map_wmi_err)?
+            .ok_or_else(|| BackendError::Other("APGeAction.SetFunction returned no uiOutput".into()))
     }
 
     fn read_battery_health_byte(&self) -> Result<u8, BackendError> {

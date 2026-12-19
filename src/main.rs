@@ -103,7 +103,7 @@ mod tests {
         APGE_READ_NORMAL, APGE_READ_PERFORMANCE, APGE_READ_SILENT, APGE_WRITE_NORMAL,
         APGE_WRITE_PERFORMANCE, APGE_WRITE_SILENT, AcerBackend, BackendError, ChargeCapability,
         ChargeLimit, FanCapability, PowerSnapshot, SystemIdentity, ThermalMode, WmiAcerBackend,
-        diagnose, self_test_fan_roundtrip, set_charge_limit, set_thermal_mode,
+        diagnose, release_fan_mapping, self_test_fan_roundtrip, set_charge_limit, set_thermal_mode,
     };
     use crate::scheduler::{
         build_boot_mode_task_xml, build_tray_task_xml, current_boot_mode_task,
@@ -119,6 +119,9 @@ mod tests {
         apge_state: RefCell<Result<u64, BackendError>>,
         apge_write_rc: u64,
         apge_stick: bool,
+        ac_online: Option<bool>,
+        qa_active: bool,
+        launch_rc: u64,
         battery_state: RefCell<Result<u8, BackendError>>,
         battery_stick: bool,
         gaming_present: bool,
@@ -137,6 +140,9 @@ mod tests {
                 apge_state: RefCell::new(Ok(APGE_READ_NORMAL)),
                 apge_write_rc: 0,
                 apge_stick: true,
+                ac_online: Some(true),
+                qa_active: false,
+                launch_rc: 0,
                 battery_state: RefCell::new(Ok(1)),
                 battery_stick: true,
                 gaming_present: true,
@@ -153,7 +159,7 @@ mod tests {
 
         fn read_power(&self) -> PowerSnapshot {
             PowerSnapshot {
-                ac_online: Some(true),
+                ac_online: self.ac_online,
                 battery_percent: Some(80),
                 has_battery: true,
             }
@@ -171,8 +177,15 @@ mod tests {
             self.apge_state.borrow().clone()
         }
 
+        fn qa_agent_active(&self) -> Result<bool, String> {
+            Ok(self.qa_active)
+        }
+
         fn write_apge_raw(&self, input: u64) -> Result<u64, BackendError> {
             self.writes.borrow_mut().push(input);
+            if matches!(input, 0x0001_01FF_FFFF_FF01 | 0x0001_00FF_FFFF_FF01) {
+                return Ok(self.launch_rc);
+            }
             if self.apge_write_rc != 0 {
                 return Ok(self.apge_write_rc);
             }
@@ -301,6 +314,67 @@ mod tests {
         let mut reject = MockBackend::swift_go_verified();
         reject.apge_write_rc = 5;
         assert!(set_thermal_mode(&reject, ThermalMode::Silent, false).is_err());
+    }
+
+    #[test]
+    fn swift_ac_mode_sets_register_launch_manager_even_on_same_mode() {
+        for mode in [ThermalMode::Normal, ThermalMode::Silent, ThermalMode::Performance] {
+            let mut mock = MockBackend::swift_go_verified();
+            mock.identity.bios_version = "V1.14".into();
+            assert!(diagnose(&mock).supports_launch_manager_fix());
+            assert!(mock.writes.borrow().is_empty());
+            assert_eq!(set_thermal_mode(&mock, mode, false).unwrap(), mode);
+            assert_eq!(*mock.writes.borrow(), [mode.write_input(), 0x0001_01FF_FFFF_FF01]);
+            mock.qa_active = true;
+            assert!(release_fan_mapping(&mock).is_err());
+            assert_eq!(mock.writes.borrow().len(), 2);
+            mock.qa_active = false;
+            release_fan_mapping(&mock).unwrap();
+            assert_eq!(mock.writes.borrow()[2], 0x0001_00FF_FFFF_FF01);
+            assert_eq!(mock.read_apge_raw().unwrap(), mode.expected_readback());
+        }
+    }
+
+    #[test]
+    fn launch_manager_is_not_inferred_from_other_acer_signatures_or_forced() {
+        for (model, bios, ac, raw) in [
+            ("Swift SFG16-71", "V1.14", Some(false), APGE_READ_NORMAL),
+            ("Swift SFG16-71", "V1.14", None, APGE_READ_NORMAL),
+            ("Swift SFG16-71", "V1.14", Some(true), 0x0006_0100),
+            ("Swift SFG16-71X", "V1.14", Some(true), APGE_READ_NORMAL),
+            ("Swift SFG16-71", "V1.15", Some(true), APGE_READ_NORMAL),
+        ] {
+            let mut mock = MockBackend::swift_go_verified();
+            mock.identity.model = model.into();
+            mock.identity.bios_version = bios.into();
+            mock.ac_online = ac;
+            *mock.apge_state.borrow_mut() = Ok(raw);
+            set_thermal_mode(&mock, ThermalMode::Silent, true).unwrap();
+            assert_eq!(*mock.writes.borrow(), [APGE_WRITE_SILENT]);
+        }
+    }
+
+    #[test]
+    fn launch_manager_rejection_and_mode_mismatch_are_not_successes() {
+        let mut mock = MockBackend::swift_go_verified();
+        mock.identity.bios_version = "V1.14".into();
+        mock.apge_stick = false;
+        assert!(set_thermal_mode(&mock, ThermalMode::Silent, false).is_err());
+        assert_eq!(*mock.writes.borrow(), [APGE_WRITE_SILENT]);
+        mock.apge_stick = true;
+        mock.launch_rc = 0xE1;
+        let err = set_thermal_mode(&mock, ThermalMode::Silent, false).unwrap_err();
+        assert!(err.contains("Launch Manager") && err.contains("0xE1"));
+    }
+
+    #[test]
+    fn self_test_never_guesses_a_restore_selector() {
+        let mock = MockBackend::swift_go_verified();
+        for raw in [0x0006_0100, 0x0006_0400, 0x1_0006_0000, 0] {
+            *mock.apge_state.borrow_mut() = Ok(raw);
+            assert!(self_test_fan_roundtrip(&mock).is_err());
+            assert!(mock.writes.borrow().is_empty());
+        }
     }
 
     #[test]

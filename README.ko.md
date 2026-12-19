@@ -6,13 +6,15 @@
 
 AcerSense, Acer Care Center, Quick Access와 백그라운드 에이전트 서비스 없이 Windows ACPI-WMI(`root\WMI`)를 직접 호출해 **80% / 100% 배터리 충전 제한**과 **Silent / Normal / Performance 동작 모드**를 제어하는 Windows 10/11 트레이·CLI 도구입니다.
 
-외부 크레이트 없이 Rust와 Win32/COM(`IWbemLocator` / `IWbemServices` / `ITaskService`)만으로 작성한 단일 실행 파일입니다 (~286 KB, 별도 런타임 불필요).
+외부 크레이트 없이 Rust와 Win32/COM(`IWbemLocator` / `IWbemServices` / `ITaskService`)만으로 작성한 단일 실행 파일입니다 (~290 KB, 별도 런타임 불필요).
 
 ---
 
 ## 다운로드
 
 [GitHub Releases](https://github.com/oddloop/AcerLight/releases/latest)에서 최신 단일 실행 파일 `AcerLight.exe`(Windows x64)를 받아 바로 실행할 수 있습니다. 별도 설치나 런타임이 필요하지 않습니다.
+
+> **빌드 확인:** 기존 v1.1.0 릴리스에는 이 수정이 없습니다. `--version`만으로는 구분할 수 없으므로 `.\AcerLight.exe --help | Out-Host` 출력에 `fan release`가 있는지 확인하세요.
 
 ---
 
@@ -42,7 +44,7 @@ AcerSense, Acer Care Center, Quick Access와 백그라운드 에이전트 서비
   - 권한이 있는 예약 작업 등록 전 `Program Files` 경로, 리파스 포인트(심볼릭 링크) 여부, 관리자 전용 소유자·쓰기 ACL을 검증합니다. 다운로드·바탕화면 등 사용자 쓰기 가능 폴더에서 포터블로 실행한 경우에는 보호된 `%ProgramFiles%\AcerLight\AcerLight.exe`로 사본을 복사하고 ACL을 잠근 뒤 등록합니다.
   - **Start with Windows**: `HighestAvailable` + 배터리 전원 허용 로그온 작업(`AcerLight_Tray`)을 등록해 로그인 시 UAC 창 없이 조용히 시작합니다.
   - **Boot Mode**: `SYSTEM` 1회성 작업(`AcerLight_BootMode`)으로 각 WMI 시도마다 타임아웃을 두어 전체 `--wait` 제한(기본 120초) 안에 지정 모드를 1회 적용하고 즉시 종료합니다(상주 프로세스 없음).
-- **스크립트 가능한 CLI 통합**: `probe`, `status [--json]`, `mode get|set`, `charge get|set`, `self-test --confirm-write`, `boot-apply`, `startup`.
+- **스크립트 가능한 CLI 통합**: `probe`, `status [--json]`, `mode get|set`, `fan release`, `charge get|set`, `self-test --confirm-write`, `boot-apply`, `startup`.
 
 ---
 
@@ -57,6 +59,17 @@ AcerSense, Acer Care Center, Quick Access와 백그라운드 에이전트 서비
 > **다른 Acer 노트북을 사용 중이신가요?** 관리자 PowerShell에서 `.\AcerLight.exe probe | Out-Host` (100% 읽기 전용)를 실행하거나 트레이 메뉴의 **Copy Diagnostics** 결과를 Issue로 공유해 주시면 호환 모델 표를 확장할 수 있습니다.
 
 ---
+
+## Swift SFG16-71 / BIOS V1.14 팬 매핑 (소스 빌드)
+
+이 기기에서는 **모드 번호만 바꾸면 Normal이 Performance보다 더 빠르게 돌 수 있습니다**. AC 전원에서 알려진 모드를 읽은 뒤 트레이, `mode set`, `boot-apply`로 모드를 적용하면 정품 Quick Access가 초기화할 때 쓰는 **Launch Manager** 플래그도 켭니다. 같은 모드를 다시 선택해도 적용됩니다. 다른 기기·BIOS, 배터리 전원, AC 여부 미확인 시에는 이 플래그를 켜지 않습니다. `--force`도 이 조건을 우회하지 않습니다.
+
+정품 서비스가 꺼진 상태에서 약 23.5 W 부하로 측정한 두 팬의 평균 회전수는 Silent **3,750 / 3,813**, Normal **5,711 / 5,626**, Performance **6,727 / 7,042 RPM**이었습니다. 이는 특정 부하에서의 관측값이며 고정 목표 RPM이 아닙니다.
+
+- **전력 주의**: 팬 전용 플래그가 아닙니다. 실기에서 고부하 시 기존 35 W를 넘어 부스트했습니다. Silent에서도 순간 전력과 온도가 올라갈 수 있습니다.
+- `mode get`은 모드만 표시합니다. `probe`나 `self-test`는 플래그를 바꾸지 않으며, RPM이나 플래그 상태를 읽지 않습니다. 자가 테스트는 복구할 수 있는 알려진 모드에서만 시작합니다.
+- **해제**: `AcerQAAgentSvis`가 실행 중이 아닐 때 관리자 PowerShell로 `.\AcerLight.exe fan release | Out-Host`를 실행하면 모드는 유지하고 플래그를 끕니다. 앱 종료나 AC 분리 시 자동 해제하지 않습니다. 다음 AC 모드 적용(예약 작업 포함) 시 다시 켜집니다.
+- 절전 복귀, 단축키, 배터리 동작은 미검증입니다. 정품 서비스 종료 등으로 플래그가 초기화되면 AC에서 모드를 다시 적용하세요. [실측 보고서](docs/THERMAL_MODE_VERIFICATION.ko.md) · [읽기 전용 Intel 전력 정책 확인](tools/Read-SwiftPolicy.ps1)
 
 ## 사용 방법
 

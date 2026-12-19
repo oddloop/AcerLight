@@ -98,9 +98,15 @@ AcerQAAgent -> fastprox.dll!CWbemInstance::Put("uiInput") -> root\WMI:APGeAction
 | **Performance** | `0x0003_0007` (`196615`) | `0x0006_0300` | `2` | `3` |
 
 구현 시 주의할 3가지 포인트:
-1. **이중 번호 체계 주의**: WebSocket API는 `Silent=0 / Normal=1 / Performance=2`이지만, 실제 펌웨어 니블은 `Normal=0 / Silent=2 / Performance=3`으로 쓰기(`(nibble << 16) | 7`)와 읽기(`0x0006_0000 | (nibble << 8)`)에 패킹됩니다.
+1. **이중 번호 체계 주의**: WebSocket API는 `Silent=0 / Normal=1 / Performance=2`이지만, 실제 펌웨어 선택자 바이트는 `Normal=0 / Silent=2 / Performance=3`으로 쓰기(`(id << 16) | 7`)와 읽기(`0x0006_0000 | (id << 8)`)에 패킹됩니다.
 2. **네이티브 COM `VARIANT` 규칙**: `IWbemClassObject::Put` 호출 시 `CIM_UINT32` (`GetFunction.uiInput`)는 `VT_I4`로, `CIM_UINT64` (`SetFunction.uiInput`)는 10진수 문자열 `VT_BSTR` (예: `"131079"`)로 전달해야 합니다.
-3. **자가 진단 시그니처**: `GetFunction(7)`이 단순 `0`/`1`이 아닌 고유한 `0x0006_0X00` 비트 패턴을 반환하므로, `AcerLight`는 하드웨어에 단 한 바이트도 쓰지 않고 미확인 Acer 기종의 호환 여부를 안전하게 자가 진단합니다.
+3. **읽기 전용 진단**: `GetFunction(7)`의 결과가 `0x0006_0000`, `0x0006_0200`, `0x0006_0300` 중 하나와 정확히 일치해야 모드 쓰기를 자동 활성화합니다. 접두부만 같은 값은 제외합니다. Launch Manager에는 별도 조건이 있습니다(4.3절).
+
+### 4.3 모드 번호 외에 필요한 초기화: Launch Manager
+
+`Swift SFG16-71` BIOS `V1.14`의 AC 실험에서 **4.2의 리드백만으로는 실제 팬 곡선을 확인할 수 없었습니다**. `AcerQAAgent` 1.4.38과 1.4.50은 `SetFanStatus`와 별개로 `SetLaunchManager`를 구현합니다. `APGeAction.SetFunction` 입력은 ON `0x0001_01FF_FFFF_FF01`, OFF `0x0001_00FF_FFFF_FF01`입니다. `app_mask=1`은 Launch Manager 상태만 지정합니다. 미지원 프로필 `0x0001_0007`과는 무관합니다.
+
+정품 서비스 없이 Performance에서 LM만 바꿔도 두 팬의 속도가 달라졌습니다. 별도 8스레드 시험에서는 LM을 끄고 켰다가 다시 끄면 CPU 패키지 전력이 34.98 → 39.16 → 35.00 W로 바뀌었습니다. **팬 전용 설정은 아닙니다.** AcerLight는 확인된 기기에서 AC 모드 적용 시에만 이를 켜고, `fan release`로 해제할 수 있습니다. [공식 UI → 서비스 → BIOS 변환과 실측](THERMAL_MODE_VERIFICATION.ko.md)을 참고하세요.
 
 ---
 
@@ -111,7 +117,7 @@ AcerQAAgent -> fastprox.dll!CWbemInstance::Put("uiInput") -> root\WMI:APGeAction
 | 서비스 | Direct WMI 제어 필수 여부 | 비고 |
 |---|---|---|
 | `AcerSense.exe` | **불필요** | Electron UI + 내부 MQTT 브로커 |
-| `AcerQAAgentSvis` | **불필요** | `5141` WSS 브로커 |
+| `AcerQAAgentSvis` | **불필요** | `5141` WSS 브로커 및 Launch Manager 초기화(4.3) |
 | `AcerCCAgentSvis` | **불필요** | `4343` WSS 브로커 |
 | `AcerDIAgentSvis` | **불필요** | `4449` 장치 정보 브로커 |
 | `AcerServiceSvc` / `AcerEZSvc` / `AcerDeviceEnablingServiceV2` | **불필요** | 보조 OEM 브로커 |
@@ -146,7 +152,7 @@ AcerQAAgent -> fastprox.dll!CWbemInstance::Put("uiInput") -> root\WMI:APGeAction
 
 후속 연구자의 시간 낭비를 막고 과장 없는 오픈소스 신뢰도를 유지하기 위해, `SFG16-71`에서 검증에 실패했거나 막힌 경로를 모두 투명하게 공개합니다.
 
-1. **신뢰할 수 있는 RPM 피드백 부재**: `0x07` 파이프와 `AcerGamingFunction` 게터 어디에서도 실제 팬 RPM을 읽지 못해, 커스텀 팬 곡선의 폐루프 검증이 불가능했습니다.
+1. **WMI·파이프에 RPM 피드백 없음**: `0x07` 파이프와 `AcerGamingFunction` 게터에서는 읽을 수 없었습니다. 이후 `SFG16-71` V1.14에서 별도 진단용 드라이버로 EC `C1FR`/`G1FR` 두 채널의 회전수를 확인했습니다([교차 실험](THERMAL_MODE_VERIFICATION.ko.md)). 이는 RPM을 읽는 경로이지 안전한 PWM 쓰기 경로가 아니며 AcerLight 자체는 EC를 직접 건드리지 않습니다.
 2. **`AcerGamingFunction` WMI (ID 14–19) 사실상 스텁 동작**: WMI 스키마에는 `SetGamingFanBehavior`/`Speed`/`Table` 메서드가 노출되지만, 모드 전환 시 게터 반환값(`1` 또는 `2`)이 변하지 않았고 단순 쓰기 실험에서도 검증 가능한 RPM/듀티 변화가 확인되지 않았습니다.
 3. **파이프 `0x18` 오판 정정**: 초기 실험에서 `SetFanTable`로 추정했던 파이프 `0x18`은 후속 분석에서 `SetGamingProfile` 경로로 판정되었으며, `APGeAction` 호출 전 파이프 리셋을 섞을 경우 `ASMSvc` 환경에 따라 타임아웃 실패를 유발했습니다.
 4. **사용자 모드 직접 ACPI 평가 차단**: `IOCTL_ACPI_EVAL_METHOD`는 관리자 권한에서도 `ERROR_ACCESS_DENIED (5)`로 거부되었습니다.

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::hardware::{
     AcerBackend, ChargeLimit, HardwareProbe, ThermalMode, WmiAcerBackend, diagnose,
-    self_test_fan_roundtrip, set_charge_limit, set_thermal_mode,
+    release_fan_mapping, self_test_fan_roundtrip, set_charge_limit, set_thermal_mode,
 };
 use crate::scheduler::{
     current_boot_mode_task, is_tray_startup_enabled, log_activity, set_boot_mode_task,
@@ -40,6 +40,10 @@ pub fn format_probe_report(probe: &HardwareProbe, elevated: bool) -> String {
     lines.push(String::new());
     lines.push(format!("BatteryControl WMI : {}", probe.charge.summary()));
     lines.push(format!("APGeAction WMI     : {}", probe.fan.summary()));
+    if probe.supports_launch_manager_fix() {
+        lines.push("Fan mapping        : Launch Manager on AC mode writes (flag not queried)".into());
+        lines.push("                     Can increase CPU boost power and heat, even in Silent.".into());
+    }
     lines.push(format!(
         "AcerGamingFunction : {}",
         if probe.has_gaming_function {
@@ -173,6 +177,8 @@ USAGE:\r\n\
   AcerLight.exe probe                   Read-only hardware & WMI capability diagnostics\r\n\
   AcerLight.exe mode get                Read current APGeAction thermal mode\r\n\
   AcerLight.exe mode set <silent|normal|performance> [--force]\r\n\
+                                        Swift SFG16-71 V1.14 AC: enable Launch Manager (can raise CPU power)\r\n\
+  AcerLight.exe fan release             Clear that flag without changing the selected mode\r\n\
   AcerLight.exe charge get              Read current BatteryControl charge limit (80/100)\r\n\
   AcerLight.exe charge set <80|100> [--force]\r\n\
   AcerLight.exe self-test --confirm-write\r\n\
@@ -214,6 +220,21 @@ pub fn run_cli(args: &[String], backend: &dyn AcerBackend) -> i32 {
                 emit_stdout(&format_status_text(&probe));
             }
             0
+        }
+        "fan" if args.len() == 2 && args[1].eq_ignore_ascii_case("release") => {
+            if !require_admin_cli() {
+                return 1;
+            }
+            match release_fan_mapping(backend) {
+                Ok(()) => {
+                    emit_stdout("Launch Manager released. Thermal mode unchanged.\r\n");
+                    0
+                }
+                Err(e) => {
+                    emit_stderr(&format!("Error: {e}\r\n"));
+                    1
+                }
+            }
         }
         "mode" | "fan" => handle_mode(&args[1..], backend),
         "charge" | "battery" => handle_charge(&args[1..], backend),

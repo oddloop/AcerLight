@@ -6,13 +6,15 @@
 
 A standalone Windows 10/11 system tray and CLI utility for Acer laptops. It controls **80% / 100% battery charge limits** and **Silent / Normal / Performance thermal modes** directly through Windows ACPI-WMI (`root\WMI`), without running AcerSense or its background agent services.
 
-Written in Rust with Win32 FFI and native COM (`IWbemLocator` / `IWbemServices` / `ITaskService`) and no external crates (~286 KB standalone `.exe`, no runtime required).
+Written in Rust with Win32 FFI and native COM (`IWbemLocator` / `IWbemServices` / `ITaskService`) and no external crates (~290 KB standalone `.exe`, no runtime required).
 
 ---
 
 ## Download
 
 Grab the latest standalone `AcerLight.exe` (Windows x64) from [GitHub Releases](https://github.com/oddloop/AcerLight/releases/latest) — no installer or runtime required.
+
+> **Check your build:** The original v1.1.0 release does not include this fix. The version string alone is not enough: look for `fan release` in `.\AcerLight.exe --help | Out-Host`.
 
 ---
 
@@ -28,7 +30,7 @@ To flip two simple switches (**80% battery charge limit** and **Silent / Normal 
 
 ## Features
 
-- **Standalone native binary**: Single ~286 KB `.exe` with no .NET Runtime, Electron, or custom kernel drivers.
+- **Standalone native binary**: Single ~290 KB `.exe` with no .NET Runtime, Electron, or custom kernel drivers.
 - **On-demand non-blocking queries**: Hardware state is queried off the UI thread on short-lived worker threads only when opening the tray menu, clicking an action, or running a CLI command, so slow WMI/firmware responses do not freeze the tray UI. Uses Windows EcoQoS and idle working-set trimming (measured at `~0.07 MB` idle working set, `~2.2 MB` private commit, `0.00%` idle CPU on Acer Swift Go 16 OLED).
 - **2-Tier Safe Auto-Diagnosis (no blind hardware writes)**:
   - **Tier 1 (Automatic, Read-Only)**: On launch, probes `BatteryControl` and `APGeAction.GetFunction(7)` without writing a single byte.
@@ -42,7 +44,7 @@ To flip two simple switches (**80% battery charge limit** and **Silent / Normal 
   - Verifies admin-only ownership, write ACLs, and non-reparse paths under `Program Files` before registering privileged tasks. When enabled from a portable user-writable folder (such as `Downloads` or `Desktop`), AcerLight automatically stages a locked-down copy under `%ProgramFiles%\AcerLight\AcerLight.exe` first.
   - **Start with Windows**: Registers a `HighestAvailable` Logon Task (`AcerLight_Tray`) with battery power enabled so the tray starts silently at logon with zero UAC prompts.
   - **Boot Mode**: Registers a `SYSTEM` one-shot task (`AcerLight_BootMode`) with per-attempt WMI timeouts inside the `--wait` deadline (default 120s), applies your chosen mode once, logs the result, and exits immediately with no resident process.
-- **Full Scriptable CLI**: `probe`, `status [--json]`, `mode get|set`, `charge get|set`, `self-test --confirm-write`, `boot-apply`, and `startup`.
+- **Full Scriptable CLI**: `probe`, `status [--json]`, `mode get|set`, `fan release`, `charge get|set`, `self-test --confirm-write`, `boot-apply`, and `startup`.
 
 ---
 
@@ -57,6 +59,17 @@ To flip two simple switches (**80% battery charge limit** and **Silent / Normal 
 > **Have another Acer laptop?** Run `.\AcerLight.exe probe | Out-Host` from an elevated PowerShell (100% read-only!) or click **Copy Diagnostics** in the tray menu and open an Issue to help expand the verified model list!
 
 ---
+
+## Swift SFG16-71 / BIOS V1.14 fan mapping (source build)
+
+On this machine **Normal can spin faster than Performance** if only the profile is written. When starting from a recognized mode on AC, tray mode selection, `mode set` and `boot-apply` also enable the **Launch Manager** flag used at Quick Access initialization. Selecting the current mode works too. Other machines, other BIOS versions, DC and unknown power states do not trigger this extra write, even with `--force`.
+
+With OEM agents stopped at about 23.5 W CPU package power, the two fans averaged **3,750 / 3,813 RPM** in Silent, **5,711 / 5,626 RPM** in Normal and **6,727 / 7,042 RPM** in Performance. These are observations under one workload, not fixed speed targets.
+
+- **Power note:** This is not a fan-only flag. The test unit boosted past the previous 35 W ceiling. Peak CPU power and temperature can increase even in Silent.
+- `mode get` reports the selector, not RPM or flag state. Neither `probe` nor `self-test` changes that flag. The round-trip test requires a recognized, restorable mode.
+- **Undo:** with `AcerQAAgentSvis` not running, run `.\AcerLight.exe fan release | Out-Host` in elevated PowerShell. This clears the flag without changing the mode. Exiting or unplugging does not automatically clear it. The next eligible mode set (including a scheduled one) enables it again.
+- Resume, hotkeys and battery behavior remain unverified. If the flag is reset, e.g. when Quick Access stops, reapply the mode on AC. [Measurements (KO)](docs/THERMAL_MODE_VERIFICATION.ko.md) · [Read-only Intel policy check](tools/Read-SwiftPolicy.ps1)
 
 ## Usage
 

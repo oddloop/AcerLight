@@ -107,10 +107,16 @@ AcerQAAgent -> fastprox.dll!CWbemInstance::Put("uiInput") -> root\WMI:APGeAction
 | **Silent** | `0x0002_0007` (`131079`) | `0x0006_0200` | `0` | `2` |
 | **Performance** | `0x0003_0007` (`196615`) | `0x0006_0300` | `2` | `3` |
 
-Notice two important implementation details:
-1. **Two incompatible numbering schemes exist inside Acer's stack**: the WebSocket API uses `0/1/2` (`Silent/Normal/Performance`), whereas the firmware/cached `FanStatus` nibble uses `2/0/3` (`Silent=2, Normal=0, Performance=3`) packed into bits `16..23` on write (`(nibble << 16) | 7`) and bits `8..15` on readback (`0x0006_0000 | (nibble << 8)`).
+Implementation details:
+1. **Two incompatible numbering schemes exist inside Acer's stack**: the WebSocket API uses `0/1/2` (`Silent/Normal/Performance`), whereas the firmware/cached `FanStatus` byte uses `2/0/3` (`Silent=2, Normal=0, Performance=3`) packed into bits `16..23` on write (`(id << 16) | 7`) and bits `8..15` on readback (`0x0006_0000 | (id << 8)`).
 2. **COM Automation VARIANT types**: Under raw Windows COM WMI (`IWbemClassObject::Put`), `CIM_UINT32` (`GetFunction.uiInput`) must be passed as `VT_I4`, whereas `CIM_UINT64` (`SetFunction.uiInput`) must be passed as a decimal string `VT_BSTR` (e.g., `"131079"`).
-3. **Self-diagnosis signature**: Because `GetFunction(7)` returns a distinctive `0x0006_0X00` signature rather than a generic `0` or `1`, `AcerLight` safely auto-detects compatible unverified Acer models with zero speculative hardware writes.
+3. **Read-only detection**: `GetFunction(7)` must return exactly `0x0006_0000`, `0x0006_0200` or `0x0006_0300` for automatic mode writes. A matching prefix alone does not qualify. Launch Manager has additional restrictions (4.3).
+
+### 4.3 Initialization beyond the selector: Launch Manager
+
+On AC with the `Swift SFG16-71` BIOS `V1.14`, **the readback in 4.2 does not identify the active fan curve**. Both AcerQAAgent 1.4.38 and 1.4.50 implement `SetLaunchManager` separately from `SetFanStatus`. The `APGeAction.SetFunction` inputs are `0x0001_01FF_FFFF_FF01` (on) and `0x0001_00FF_FFFF_FF01` (off). The application mask selects only Launch Manager. This is not the unadvertised profile `0x0001_0007`.
+
+With the OEM agents stopped and Performance held constant, toggling the flag changed both fan speeds. **This flag also affects power**: in a separate eight-thread test, CPU package power went from 34.98 to 39.16 and back to 35.00 W as the flag went off → on → off. AcerLight enables it only on eligible AC mode writes and offers `fan release` to clear it. See the [UI → agent → BIOS trace and tachometer data (KO)](THERMAL_MODE_VERIFICATION.ko.md).
 
 ---
 
@@ -121,7 +127,7 @@ The OEM base kernel anchor is `ACPI\1025165F` (`\_SB.PC00.AEVD`, service `AcerAp
 | Service | Needed for Direct WMI (`BatteryControl` / `APGeAction`)? | Notes |
 |---|---|---|
 | `AcerSense.exe` (UWP/Electron) | **No** | Pure frontend + local MQTT broker |
-| `AcerQAAgentSvis` | **No** | Local WSS broker (`5141`) |
+| `AcerQAAgentSvis` | **No** | Local WSS broker (`5141`) and Launch Manager initialization (4.3) |
 | `AcerCCAgentSvis` | **No** | Local WSS broker (`4343`) |
 | `AcerDIAgentSvis` | **No** | Device Info WSS broker (`4449`) |
 | `AcerServiceSvc` / `AcerEZSvc` / `AcerDeviceEnablingServiceV2` | **No** | Auxiliary OEM brokers |
@@ -160,7 +166,7 @@ Disassembling the live ACPI DSDT (`DSDT_ACRSYS_ACRPRDCT_00000002`) confirmed the
 
 In the interest of engineering honesty and saving future researchers time, here are the paths tested on `SFG16-71` that did **not** yield safe, verified arbitrary PWM fan curve control:
 
-1. **No reliable RPM feedback on `SFG16-71`**: Neither the `0x07` named-pipe sweep nor `AcerGamingFunction` getters exposed live fan RPM readings, making closed-loop fan-curve validation impossible without acoustic guesswork.
+1. **No RPM feedback via WMI or the pipe**: Neither the `0x07` pipe nor `AcerGamingFunction` exposed live fan speeds. Later [cross-over measurements](THERMAL_MODE_VERIFICATION.ko.md) on the SFG16-71 V1.14 found two EC tachometers (`C1FR`/`G1FR`) using a separate diagnostic driver. This does not establish a safe PWM write path. AcerLight itself does not access the EC directly.
 2. **`AcerGamingFunction` WMI (Method IDs 14–19) appears stubbed/unresponsive on non-gaming Swift**:
    - Methods exist in WMI metadata (`SetGamingFanBehavior`, `GetGamingFanBehavior`, `SetGamingFanSpeed`, `GetGamingFanSpeed`, `SetGamingFanTable`, `GetGamingFanTable`), but getter return values (`1` or `2`) never changed across `Silent / Normal / Performance` switches, and simple setter probes did not produce verified RPM/duty changes.
 3. **Named-pipe command `0x18` misattribution corrected**:
