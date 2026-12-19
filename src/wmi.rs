@@ -6,15 +6,16 @@ use crate::win32::{
     BSTR, CIM_UINT32, CIM_UINT64, CIMTYPE, CLSCTX_INPROC_SERVER, CLSID_WBEM_LOCATOR,
     COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
     CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize, EOAC_NONE, HRESULT,
-    IEnumWbemClassObject, IID_IWBEM_LOCATOR, IWbemClassObject, IWbemLocator, IWbemServices,
-    RPC_C_AUTHN_LEVEL_CALL, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE,
-    RPC_C_IMP_LEVEL_IMPERSONATE, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK, SAFEARRAY,
-    SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayGetLBound,
-    SafeArrayGetUBound, SafeArrayGetVartype, SafeArrayUnaccessData, SysAllocString, SysFreeString,
-    SysStringLen, ULONG, VARIANT, VARTYPE, VT_ARRAY, VT_BSTR, VT_EMPTY, VT_I1, VT_I2, VT_I4,
-    VT_I8, VT_NULL, VT_UI1, VT_UI2, VT_UI4, VT_UI8, VariantClear, VariantInit,
-    WBEM_E_ACCESS_DENIED, WBEM_E_INVALID_CLASS, WBEM_E_NOT_FOUND, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE, WBEM_S_NO_ERROR, format_hresult, to_wide,
+    IEnumWbemClassObject, IID_IWBEM_CLASS_OBJECT, IID_IWBEM_LOCATOR, IUnknown, IWbemClassObject,
+    IWbemLocator, IWbemServices, RPC_C_AUTHN_LEVEL_CALL, RPC_C_AUTHN_LEVEL_DEFAULT,
+    RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, RPC_C_IMP_LEVEL_IMPERSONATE, RPC_E_CHANGED_MODE,
+    RPC_E_TOO_LATE, S_FALSE, S_OK, SAFEARRAY, SafeArrayAccessData, SafeArrayCreateVector,
+    SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype,
+    SafeArrayUnaccessData, SysAllocString, SysFreeString, SysStringLen, ULONG, VARIANT, VARTYPE,
+    VT_ARRAY, VT_BSTR, VT_EMPTY, VT_I1, VT_I2, VT_I4, VT_I8, VT_NULL, VT_UI1, VT_UI2, VT_UI4,
+    VT_UI8, VT_UNKNOWN, VariantClear, VariantInit, WBEM_E_ACCESS_DENIED, WBEM_E_INVALID_CLASS,
+    WBEM_E_NOT_FOUND, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
+    WBEM_S_NO_ERROR, format_hresult, to_wide,
 };
 
 #[derive(Debug, Clone)]
@@ -319,6 +320,24 @@ impl SafeVariant {
             result
         }
     }
+
+    pub fn as_wmi_object(&self) -> Option<WmiObject> {
+        if self.raw.vt != VT_UNKNOWN {
+            return None;
+        }
+        unsafe {
+            let punk = self.raw.data.punkVal as *mut IUnknown;
+            if punk.is_null() {
+                return None;
+            }
+            let mut out: *mut c_void = ptr::null_mut();
+            let hr = ((*(*punk).vtbl).QueryInterface)(punk, &IID_IWBEM_CLASS_OBJECT, &mut out);
+            if hr < 0 || out.is_null() {
+                return None;
+            }
+            Some(WmiObject::from_raw(out as *mut IWbemClassObject))
+        }
+    }
 }
 
 impl Drop for SafeVariant {
@@ -386,6 +405,14 @@ impl WmiObject {
         Ok(var.as_u8_vec())
     }
 
+    pub fn get_embedded_object(&self, name: &str) -> Result<Option<WmiObject>, WmiError> {
+        let (var, _) = self.get_variant(name)?;
+        if var.is_null_or_empty() {
+            return Ok(None);
+        }
+        Ok(var.as_wmi_object())
+    }
+
     pub fn put_variant(&self, name: &str, var: &mut SafeVariant) -> Result<(), WmiError> {
         let name_w = to_wide(name);
         let hr = unsafe {
@@ -399,6 +426,12 @@ impl WmiObject {
 
     pub fn put_u8(&self, name: &str, val: u8) -> Result<(), WmiError> {
         let mut var = SafeVariant::from_u8(val);
+        self.put_variant(name, &mut var)
+    }
+
+    /// Sets a 16-bit unsigned integer property (`CIM_UINT16` maps to `VT_I4` in WMI COM Automation).
+    pub fn put_u16(&self, name: &str, val: u16) -> Result<(), WmiError> {
+        let mut var = SafeVariant::from_i32(val as i32);
         self.put_variant(name, &mut var)
     }
 
@@ -615,7 +648,7 @@ impl WmiConnection {
         Ok(WmiObject::from_raw(obj))
     }
 
-    pub fn query_first(&self, wql: &str) -> Result<Option<WmiObject>, WmiError> {
+    fn exec_query_enum(&self, wql: &str) -> Result<WmiEnum, WmiError> {
         let lang = BStr::new("WQL")?;
         let query = BStr::new(wql)?;
         let mut raw_enum: *mut IEnumWbemClassObject = ptr::null_mut();
@@ -645,7 +678,24 @@ impl WmiConnection {
                 EOAC_NONE,
             );
         }
+        Ok(enumerator)
+    }
+
+    pub fn query_first(&self, wql: &str) -> Result<Option<WmiObject>, WmiError> {
+        let enumerator = self.exec_query_enum(wql)?;
         enumerator.next_one(5_000)
+    }
+
+    pub fn query_all(&self, wql: &str, max_items: usize) -> Result<Vec<WmiObject>, WmiError> {
+        let enumerator = self.exec_query_enum(wql)?;
+        let mut items = Vec::new();
+        while items.len() < max_items {
+            match enumerator.next_one(5_000)? {
+                Some(obj) => items.push(obj),
+                None => break,
+            }
+        }
+        Ok(items)
     }
 
     pub fn first_instance_relpath(&self, class_name: &str) -> Result<Option<String>, WmiError> {
@@ -656,26 +706,22 @@ impl WmiConnection {
         inst.get_string("__RELPATH")
     }
 
-    pub fn exec_instance_method<F>(
+    pub fn exec_method_on_relpath<F>(
         &self,
-        class_name: &str,
+        class_def: &WmiObject,
+        relpath: &str,
         method_name: &str,
         configure_in: F,
     ) -> Result<Option<WmiObject>, WmiError>
     where
         F: FnOnce(&WmiObject) -> Result<(), WmiError>,
     {
-        let class_def = self.get_object(class_name)?;
-        let relpath = self
-            .first_instance_relpath(class_name)?
-            .ok_or_else(|| WmiError::new(WBEM_E_NOT_FOUND, format!("No instance of {class_name}")))?;
-
         let in_params = class_def.spawn_method_in_params(method_name)?;
         if let Some(ref params) = in_params {
             configure_in(params)?;
         }
 
-        let path_bstr = BStr::new(&relpath)?;
+        let path_bstr = BStr::new(relpath)?;
         let method_bstr = BStr::new(method_name)?;
         let mut out_raw: *mut IWbemClassObject = ptr::null_mut();
 
@@ -698,7 +744,7 @@ impl WmiConnection {
         if hr < 0 && hr != WBEM_S_NO_ERROR {
             return Err(WmiError::new(
                 hr,
-                format!("ExecMethod({class_name}.{method_name}) failed"),
+                format!("ExecMethod({relpath}.{method_name}) failed"),
             ));
         }
 
@@ -708,6 +754,22 @@ impl WmiConnection {
         } else {
             Ok(Some(WmiObject::from_raw(out_raw)))
         }
+    }
+
+    pub fn exec_instance_method<F>(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        configure_in: F,
+    ) -> Result<Option<WmiObject>, WmiError>
+    where
+        F: FnOnce(&WmiObject) -> Result<(), WmiError>,
+    {
+        let class_def = self.get_object(class_name)?;
+        let relpath = self
+            .first_instance_relpath(class_name)?
+            .ok_or_else(|| WmiError::new(WBEM_E_NOT_FOUND, format!("No instance of {class_name}")))?;
+        self.exec_method_on_relpath(&class_def, &relpath, method_name, configure_in)
     }
 }
 

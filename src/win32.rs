@@ -73,6 +73,7 @@ pub const VT_I2: VARTYPE = 2;
 pub const VT_I4: VARTYPE = 3;
 pub const VT_BSTR: VARTYPE = 8;
 pub const VT_BOOL: VARTYPE = 11;
+pub const VT_UNKNOWN: VARTYPE = 13;
 pub const VT_I1: VARTYPE = 16;
 pub const VT_UI1: VARTYPE = 17;
 pub const VT_UI2: VARTYPE = 18;
@@ -98,11 +99,25 @@ pub const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
 
 pub const WM_DESTROY: UINT = 0x0002;
 pub const WM_CLOSE: UINT = 0x0010;
+pub const WM_QUIT: UINT = 0x0012;
 pub const WM_TIMER: UINT = 0x0113;
 pub const WM_LBUTTONUP: UINT = 0x0202;
 pub const WM_RBUTTONUP: UINT = 0x0205;
+pub const WM_POWERBROADCAST: UINT = 0x0218;
 pub const WM_CONTEXTMENU: UINT = 0x007B;
 pub const WM_APP: UINT = 0x8000;
+
+pub const PM_REMOVE: UINT = 0x0001;
+pub const MSGFLT_ALLOW: DWORD = 1;
+pub const QS_ALLINPUT: DWORD = 0x04FF;
+pub const INFINITE: DWORD = 0xFFFF_FFFF;
+pub const WAIT_OBJECT_0: DWORD = 0;
+pub const FILE_NOTIFY_CHANGE_FILE_NAME: DWORD = 0x0000_0001;
+pub const FILE_NOTIFY_CHANGE_LAST_WRITE: DWORD = 0x0000_0010;
+
+pub const PBT_APMRESUMESUSPEND: WPARAM = 0x0007;
+pub const PBT_APMPOWERSTATUSCHANGE: WPARAM = 0x000A;
+pub const PBT_APMRESUMEAUTOMATIC: WPARAM = 0x0012;
 
 pub const HWND_BROADCAST: HWND = 0xFFFFusize as HWND;
 
@@ -236,6 +251,14 @@ pub const IID_IWBEM_LOCATOR: GUID = GUID {
     data4: [0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24],
 };
 
+// {dc12a681-737f-11cf-884d-00aa004b2e24}
+pub const IID_IWBEM_CLASS_OBJECT: GUID = GUID {
+    data1: 0xdc12_a681,
+    data2: 0x737f,
+    data3: 0x11cf,
+    data4: [0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24],
+};
+
 // {0f87369f-a4e5-4cfc-bd3e-73e6154572dd}
 pub const CLSID_TASK_SCHEDULER: GUID = GUID {
     data1: 0x0f87_369f,
@@ -296,6 +319,7 @@ pub union VARIANT_DATA {
     pub cVal: i8,
     pub boolVal: i16,
     pub bstrVal: BSTR,
+    pub punkVal: *mut c_void,
     pub parray: *mut SAFEARRAY,
     pub raw: [u64; 2],
 }
@@ -319,6 +343,18 @@ impl Default for VARIANT {
 const _: () = assert!(size_of::<VARIANT>() == 24);
 
 // ---- WMI COM Interfaces (verified directly against Windows SDK 10.0.22621.0 WbemCli.h) ----
+
+#[repr(C)]
+pub struct IUnknown {
+    pub vtbl: *const IUnknownVtbl,
+}
+
+#[repr(C)]
+pub struct IUnknownVtbl {
+    pub QueryInterface: unsafe extern "system" fn(*mut IUnknown, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub AddRef: unsafe extern "system" fn(*mut IUnknown) -> ULONG,
+    pub Release: unsafe extern "system" fn(*mut IUnknown) -> ULONG,
+}
 
 #[repr(C)]
 pub struct IWbemLocator {
@@ -661,6 +697,19 @@ pub struct NOTIFYICONDATAW {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+pub struct FILETIME {
+    pub dwLowDateTime: DWORD,
+    pub dwHighDateTime: DWORD,
+}
+
+impl FILETIME {
+    pub fn to_u64(self) -> u64 {
+        ((self.dwHighDateTime as u64) << 32) | (self.dwLowDateTime as u64)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct SYSTEM_POWER_STATUS {
     pub ACLineStatus: BYTE,
     pub BatteryFlag: BYTE,
@@ -707,6 +756,11 @@ unsafe extern "system" {
     pub fn CloseHandle(hObject: HANDLE) -> BOOL;
     pub fn GetCurrentProcess() -> HANDLE;
     pub fn GetSystemPowerStatus(lpSystemPowerStatus: *mut SYSTEM_POWER_STATUS) -> BOOL;
+    pub fn GetSystemTimes(
+        lpIdleTime: *mut FILETIME,
+        lpKernelTime: *mut FILETIME,
+        lpUserTime: *mut FILETIME,
+    ) -> BOOL;
     pub fn SetProcessInformation(
         hProcess: HANDLE,
         ProcessInformationClass: i32,
@@ -725,6 +779,13 @@ unsafe extern "system" {
         lpNewFileName: *const u16,
         dwFlags: DWORD,
     ) -> BOOL;
+    pub fn FindFirstChangeNotificationW(
+        lpPathName: *const u16,
+        bWatchSubtree: BOOL,
+        dwNotifyFilter: DWORD,
+    ) -> HANDLE;
+    pub fn FindNextChangeNotification(hChangeHandle: HANDLE) -> BOOL;
+    pub fn FindCloseChangeNotification(hChangeHandle: HANDLE) -> BOOL;
     pub fn AttachConsole(dwProcessId: DWORD) -> BOOL;
     pub fn GetStdHandle(nStdHandle: DWORD) -> HANDLE;
     pub fn GetConsoleMode(hConsoleHandle: HANDLE, lpMode: *mut DWORD) -> BOOL;
@@ -879,6 +940,26 @@ unsafe extern "system" {
     pub fn DestroyWindow(hWnd: HWND) -> BOOL;
     pub fn DefWindowProcW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: UINT, wMsgFilterMax: UINT) -> BOOL;
+    pub fn PeekMessageW(
+        lpMsg: *mut MSG,
+        hWnd: HWND,
+        wMsgFilterMin: UINT,
+        wMsgFilterMax: UINT,
+        wRemoveMsg: UINT,
+    ) -> BOOL;
+    pub fn MsgWaitForMultipleObjects(
+        nCount: DWORD,
+        pHandles: *const HANDLE,
+        fWaitAll: BOOL,
+        dwMilliseconds: DWORD,
+        dwWakeMask: DWORD,
+    ) -> DWORD;
+    pub fn ChangeWindowMessageFilterEx(
+        hwnd: HWND,
+        message: UINT,
+        action: DWORD,
+        pChangeFilterStruct: *mut c_void,
+    ) -> BOOL;
     pub fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
     pub fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;
     pub fn PostQuitMessage(nExitCode: i32);

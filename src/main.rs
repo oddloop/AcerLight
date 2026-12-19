@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod auto;
 mod cli;
 mod hardware;
 mod scheduler;
@@ -11,6 +12,7 @@ use std::env;
 use std::process;
 use std::ptr;
 
+use crate::auto::CONFIG_SYNC_MSG_NAME;
 use crate::hardware::WmiAcerBackend;
 use crate::win32::{
     CloseHandle, CreateMutexW, ERROR_ALREADY_EXISTS, GetLastError, HWND_BROADCAST, PostMessageW,
@@ -48,6 +50,8 @@ fn main() {
 
     let activate_msg_w = to_wide(ACTIVATE_MSG_NAME);
     let activate_msg = unsafe { RegisterWindowMessageW(activate_msg_w.as_ptr()) };
+    let config_sync_msg_w = to_wide(CONFIG_SYNC_MSG_NAME);
+    let config_sync_msg = unsafe { RegisterWindowMessageW(config_sync_msg_w.as_ptr()) };
 
     let mutex_w = to_wide(MUTEX_NAME);
     let mutex = unsafe { CreateMutexW(ptr::null_mut(), 1, mutex_w.as_ptr()) };
@@ -65,7 +69,7 @@ fn main() {
     }
 
     let exit_code = match ComGuard::init() {
-        Ok(_com) => tray::run_tray(activate_msg),
+        Ok(_com) => tray::run_tray(activate_msg, config_sync_msg),
         Err(e) => {
             show_message_box("AcerLight", &format!("COM initialization failed: {e}"), true);
             1
@@ -98,6 +102,10 @@ fn run_cli_entry(args: &[String]) -> i32 {
 mod tests {
     use std::cell::RefCell;
 
+    use crate::auto::{
+        AutoConfig, AutoController, AutoDecision, CpuUsageSampler, TelemetrySample,
+        compute_cpu_percent, decode_esif_power_mw, decode_esif_temp_dk, parse_auto_setting,
+    };
     use crate::cli::{format_probe_report, format_status_json};
     use crate::hardware::{
         APGE_READ_NORMAL, APGE_READ_PERFORMANCE, APGE_READ_SILENT, APGE_WRITE_NORMAL,
@@ -548,6 +556,217 @@ mod tests {
             prot_res.is_err(),
             "Temp file must fail protected executable validation"
         );
+    }
+
+    #[test]
+    fn auto_controller_promotes_on_sustained_load_and_ignores_short_spikes() {
+        let cfg = AutoConfig::default();
+        let mut ctrl = AutoController::new(ThermalMode::Normal, cfg);
+
+        let idle = TelemetrySample {
+            ac_online: Some(true),
+            cpu_pct: Some(5.0),
+            pkg_power_w: Some(4.5),
+            tcpu_c: Some(36.0),
+            esif_available: true,
+        };
+        let heavy_cpu = TelemetrySample {
+            ac_online: Some(true),
+            cpu_pct: Some(60.0),
+            pkg_power_w: Some(20.0),
+            tcpu_c: Some(65.0),
+            esif_available: true,
+        };
+        let heavy_pkg = TelemetrySample {
+            ac_online: Some(true),
+            cpu_pct: Some(18.0),
+            pkg_power_w: Some(30.0),
+            tcpu_c: Some(70.0),
+            esif_available: true,
+        };
+        let hot_tcpu = TelemetrySample {
+            ac_online: Some(true),
+            cpu_pct: Some(20.0),
+            pkg_power_w: Some(20.0),
+            tcpu_c: Some(80.0),
+            esif_available: true,
+        };
+
+        // 1-tick spike then idle -> never promotes
+        assert_eq!(ctrl.evaluate(&heavy_cpu), AutoDecision::Stay);
+        assert_eq!(ctrl.evaluate(&idle), AutoDecision::Stay);
+
+        // 2 consecutive heavy CPU ticks -> promotes to Performance
+        assert_eq!(ctrl.evaluate(&heavy_cpu), AutoDecision::Stay);
+        match ctrl.evaluate(&heavy_cpu) {
+            AutoDecision::SwitchTo { target, .. } => assert_eq!(target, ThermalMode::Performance),
+            other => panic!("expected promote on CPU, got {other:?}"),
+        }
+
+        // Verify package power alone (e.g. iGPU load) promotes after 2 ticks
+        let mut ctrl_pwr = AutoController::new(ThermalMode::Normal, cfg);
+        assert_eq!(ctrl_pwr.evaluate(&heavy_pkg), AutoDecision::Stay);
+        match ctrl_pwr.evaluate(&heavy_pkg) {
+            AutoDecision::SwitchTo { target, .. } => assert_eq!(target, ThermalMode::Performance),
+            other => panic!("expected promote on PKG W, got {other:?}"),
+        }
+
+        // Verify temperature safety net promotes after 2 ticks
+        let mut ctrl_temp = AutoController::new(ThermalMode::Normal, cfg);
+        assert_eq!(ctrl_temp.evaluate(&hot_tcpu), AutoDecision::Stay);
+        match ctrl_temp.evaluate(&hot_tcpu) {
+            AutoDecision::SwitchTo { target, .. } => assert_eq!(target, ThermalMode::Performance),
+            other => panic!("expected promote on TCPU, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auto_controller_demotes_only_after_calm_and_cool_hold_or_immediately_on_battery() {
+        let cfg = AutoConfig::default();
+        let mut ctrl = AutoController::new(ThermalMode::Performance, cfg);
+
+        let still_hot = TelemetrySample {
+            ac_online: Some(true),
+            cpu_pct: Some(5.0),
+            pkg_power_w: Some(5.0),
+            tcpu_c: Some(68.0),
+            esif_available: true,
+        };
+        let calm_cool = TelemetrySample {
+            ac_online: Some(true),
+            cpu_pct: Some(6.0),
+            pkg_power_w: Some(4.8),
+            tcpu_c: Some(52.0),
+            esif_available: true,
+        };
+        let brief_load = TelemetrySample {
+            ac_online: Some(true),
+            cpu_pct: Some(25.0),
+            pkg_power_w: Some(18.0),
+            tcpu_c: Some(58.0),
+            esif_available: true,
+        };
+
+        // Hot CPU stays in Performance so strong fan flushes heat first
+        for _ in 0..10 {
+            assert_eq!(ctrl.evaluate(&still_hot), AutoDecision::Stay);
+        }
+
+        // Partial calm streak interrupted by brief load -> resets streak
+        for _ in 0..5 {
+            assert_eq!(ctrl.evaluate(&calm_cool), AutoDecision::Stay);
+        }
+        assert_eq!(ctrl.evaluate(&brief_load), AutoDecision::Stay);
+
+        // Full 8 consecutive calm+cool ticks -> demotes to Normal
+        for _ in 0..7 {
+            assert_eq!(ctrl.evaluate(&calm_cool), AutoDecision::Stay);
+        }
+        match ctrl.evaluate(&calm_cool) {
+            AutoDecision::SwitchTo { target, .. } => assert_eq!(target, ThermalMode::Normal),
+            other => panic!("expected demote to Normal, got {other:?}"),
+        }
+
+        // Immediate demote on battery (DC), and never promotes on battery
+        let mut ctrl_dc = AutoController::new(ThermalMode::Performance, cfg);
+        let on_battery_heavy = TelemetrySample {
+            ac_online: Some(false),
+            cpu_pct: Some(90.0),
+            pkg_power_w: Some(40.0),
+            tcpu_c: Some(85.0),
+            esif_available: true,
+        };
+        match ctrl_dc.evaluate(&on_battery_heavy) {
+            AutoDecision::SwitchTo { target, .. } => assert_eq!(target, ThermalMode::Normal),
+            other => panic!("expected immediate DC demote, got {other:?}"),
+        }
+        ctrl_dc.sync_mode(ThermalMode::Normal);
+        for _ in 0..5 {
+            assert_eq!(ctrl_dc.evaluate(&on_battery_heavy), AutoDecision::Stay);
+        }
+    }
+
+    #[test]
+    fn auto_controller_handles_cpu_only_fallback_and_initial_selection() {
+        let cfg = AutoConfig::default();
+        let mut ctrl = AutoController::new(ThermalMode::Normal, cfg);
+
+        let cpu_only_load = TelemetrySample {
+            ac_online: Some(true),
+            cpu_pct: Some(45.0),
+            pkg_power_w: None,
+            tcpu_c: None,
+            esif_available: false,
+        };
+        let cpu_only_idle = TelemetrySample {
+            ac_online: Some(true),
+            cpu_pct: Some(8.0),
+            pkg_power_w: None,
+            tcpu_c: None,
+            esif_available: false,
+        };
+
+        assert_eq!(ctrl.choose_initial_mode(&cpu_only_idle), ThermalMode::Normal);
+        assert_eq!(
+            ctrl.choose_initial_mode(&cpu_only_load),
+            ThermalMode::Performance
+        );
+
+        assert_eq!(ctrl.evaluate(&cpu_only_load), AutoDecision::Stay);
+        match ctrl.evaluate(&cpu_only_load) {
+            AutoDecision::SwitchTo { target, .. } => assert_eq!(target, ThermalMode::Performance),
+            other => panic!("expected CPU-only promote, got {other:?}"),
+        }
+        ctrl.sync_mode(ThermalMode::Performance);
+
+        // Missing all telemetry must NOT falsely demote
+        let no_sensors = TelemetrySample {
+            ac_online: Some(true),
+            cpu_pct: None,
+            pkg_power_w: None,
+            tcpu_c: None,
+            esif_available: false,
+        };
+        for _ in 0..10 {
+            assert_eq!(ctrl.evaluate(&no_sensors), AutoDecision::Stay);
+        }
+
+        // Silent mode aligns back to Normal baseline
+        let mut ctrl_silent = AutoController::new(ThermalMode::Silent, cfg);
+        match ctrl_silent.evaluate(&cpu_only_idle) {
+            AutoDecision::SwitchTo { target, .. } => assert_eq!(target, ThermalMode::Normal),
+            other => panic!("expected Silent -> Normal baseline, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auto_telemetry_math_and_settings_parser_are_exact() {
+        // GetSystemTimes: kernel includes idle. Total=200 (150 kernel + 50 user), idle=100 -> 50% busy
+        let pct = compute_cpu_percent((1000, 2000, 500), (1100, 2150, 550)).unwrap();
+        assert!((pct - 50.0).abs() < 0.01);
+        assert_eq!(compute_cpu_percent((100, 100, 0), (200, 200, 0)), Some(0.0));
+        assert_eq!(compute_cpu_percent((100, 200, 50), (100, 200, 50)), None);
+
+        // Live Win32 GetSystemTimes sanity check
+        let mut sampler = CpuUsageSampler::new();
+        assert_eq!(sampler.sample(), None);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        if let Some(live_pct) = sampler.sample() {
+            assert!((0.0..=100.0).contains(&live_pct));
+        }
+
+        // ESIF decoders
+        assert!((decode_esif_temp_dk(3082).unwrap() - 35.0).abs() < 0.01);
+        assert_eq!(decode_esif_temp_dk(0), None);
+        assert_eq!(decode_esif_temp_dk(9999), None);
+        assert!((decode_esif_power_mw(6466).unwrap() - 6.466).abs() < 0.001);
+        assert_eq!(decode_esif_power_mw(999_999), None);
+
+        // Settings parser
+        assert!(parse_auto_setting("auto_mode=normal-performance\r\n"));
+        assert!(parse_auto_setting("# comment\nauto_mode = ON\n"));
+        assert!(!parse_auto_setting("auto_mode=off\r\n"));
+        assert!(!parse_auto_setting(""));
     }
 
     trait ProbeMockExt {

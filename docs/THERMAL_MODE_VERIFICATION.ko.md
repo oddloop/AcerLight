@@ -305,3 +305,22 @@ APGeAction.SetFunction(uiInput: uint64)
 | **USB4 5A E-Marker 케이블** | `+26.0 ~ +26.9 W` | **`+24.90 ~ +25.82 W` (동시 충전)** | **`12,876 → 12,888 mV`** | `0` (해소) | 벽면 유입 **`~90 W`+**, 풀로드 중 배터리 방전 0 |
 
 - **EC 배터리 텔레메트리 오표시 확인 (`DSDT BAT1._BST`)**: AC 연결 중 벽면 입력 부족으로 하이브리드 방전(`EC BAC0 < 0`)이 일어나도 Acer EC V1.14는 `BST0`를 `0x02(Charging)`로 유지하고 `_BST`가 `abs(BAC0)`를 반환한다. 이로 인해 Windows `root\WMI:BatteryStatus`가 배터리 방전을 양수 `ChargeRate`로 오표시한다. 또한 `EC 0x04 ADAP = 4`는 60 W와 100 W 협상 양쪽에서 동일하게 관측되었다.
+
+### 8.5 유휴(무부하) 팬속 실측 및 `Auto (Normal <-> Performance)` 실기 검증 (v1.2.0)
+
+AC 유휴(`PKG 2.4~6.1 W`, `TCPU 34~37°C`, `SEN3 30~31°C`) 상태에서 모드별 실제 팬 RPM을 1분간 대조했다.
+
+| 유휴 모드 (`AC`, `34~37°C`) | `C1FR / G1FR` RPM | 비고 |
+|---|---:|---|
+| `Performance + LM=1` | **`3,061 / 3,529~3,571`** | 34°C 완전 무부하에서도 EC 하한으로 상시 회전 |
+| **`Normal + LM=1`** | **`0 / 0`** | 전환 2초 내 완전 정지(무소음) |
+| `Silent + LM=1` | **`0 / 0`** | 완전 정지 유지 |
+| `Silent + LM=0` | `0 → 3,260 / 3,191` (`EC 38°C`) | `LM=0`이면 38°C에서 오히려 회전 시작 |
+
+이 실측을 바탕으로 `AcerLight` v1.2.0에 드라이버리스 **`Auto (Normal <-> Performance)`** 모드(`src/auto.rs`, `GetSystemTimes` + `root\WMI:EsifDeviceInformation` 패키지 전력·온도, 2초 주기)를 구현하고 `AcerLight_Tray` 상주 상태에서 실기 검증했다:
+
+- **유휴**: `Normal + LM=1`, `0 / 0 RPM` 유지 (`36°C`).
+- **1.2초 단기 12T 스파이크**: 승격 미발생 (`Normal` 유지, 오탐 0).
+- **지속 12T 부하**: `Auto: Normal -> Performance [sustained load (CPU 100%, 52.1W, 73C)]` 자동 승격 확인.
+- **부하 종료 후 쿨다운**: `Performance` 팬으로 60°C 이하까지 냉각 후 16초 안정화 뒤 `Auto: Performance -> Normal [idle/cool (CPU 2%, 5.4W, 41C)]` 자동 복귀, 이어 `0 / 0 RPM` 완전 정지 확인.
+- **크로스세션 CLI 동기화 & 오버헤드**: `FindFirstChangeNotificationW` + `MsgWaitForMultipleObjects`로 Session 0 CLI(`mode set` / `auto on`)가 Session 1 트레이에 즉시 반영됨을 확인. 87초 연속 감시·전환 시험 동안 `AcerLight.exe` CPU 사용량 `+0.032 s` (`~0.04%`), 워킹셋 `2.76 MB`.

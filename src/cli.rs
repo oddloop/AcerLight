@@ -2,6 +2,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::auto::{
+    broadcast_config_changed, is_auto_mode_enabled, read_oneshot_telemetry, set_auto_mode_enabled,
+};
 use crate::hardware::{
     AcerBackend, ChargeLimit, HardwareProbe, ThermalMode, WmiAcerBackend, diagnose,
     release_fan_mapping, self_test_fan_roundtrip, set_charge_limit, set_thermal_mode,
@@ -62,6 +65,14 @@ pub fn format_probe_report(probe: &HardwareProbe, elevated: bool) -> String {
     ));
     lines.push(String::new());
     lines.push(format!(
+        "Auto Mode          : {}",
+        if is_auto_mode_enabled() {
+            "Enabled (Normal <-> Performance, in tray)"
+        } else {
+            "Disabled"
+        }
+    ));
+    lines.push(format!(
         "Tray Startup Task  : {}",
         if is_tray_startup_enabled() {
             "Enabled (Task Scheduler, no UAC)"
@@ -104,12 +115,18 @@ pub fn format_status_text(probe: &HardwareProbe) -> String {
         .current_limit()
         .map(|c| c.to_string())
         .unwrap_or_else(|| probe.charge.summary());
+    let auto_str = if is_auto_mode_enabled() {
+        "Enabled (Normal <-> Performance)"
+    } else {
+        "Disabled"
+    };
     format!(
-        "Model:  {} {}\r\nPower:  {}\r\nMode:   {}\r\nCharge: {}\r\n",
+        "Model:  {} {}\r\nPower:  {}\r\nMode:   {}\r\nAuto:   {}\r\nCharge: {}\r\n",
         probe.identity.manufacturer,
         probe.identity.model,
         probe.power.short_label(),
         fan,
+        auto_str,
         charge
     )
 }
@@ -137,7 +154,7 @@ pub fn format_status_json(probe: &HardwareProbe) -> String {
         .unwrap_or_else(|| "null".to_string());
 
     format!(
-        "{{\r\n  \"manufacturer\": \"{}\",\r\n  \"model\": \"{}\",\r\n  \"bios\": \"{}\",\r\n  \"acOnline\": {},\r\n  \"batteryPercent\": {},\r\n  \"thermalMode\": {},\r\n  \"thermalWritable\": {},\r\n  \"chargeLimit\": {},\r\n  \"chargeWritable\": {}\r\n}}\r\n",
+        "{{\r\n  \"manufacturer\": \"{}\",\r\n  \"model\": \"{}\",\r\n  \"bios\": \"{}\",\r\n  \"acOnline\": {},\r\n  \"batteryPercent\": {},\r\n  \"thermalMode\": {},\r\n  \"thermalWritable\": {},\r\n  \"autoMode\": {},\r\n  \"chargeLimit\": {},\r\n  \"chargeWritable\": {}\r\n}}\r\n",
         json_escape(&probe.identity.manufacturer),
         json_escape(&probe.identity.model),
         json_escape(&probe.identity.bios_version),
@@ -145,6 +162,7 @@ pub fn format_status_json(probe: &HardwareProbe) -> String {
         batt_pct,
         fan_mode,
         probe.fan.is_writable_auto(),
+        is_auto_mode_enabled(),
         charge_pct,
         probe.charge.is_writable_auto(),
     )
@@ -178,6 +196,7 @@ USAGE:\r\n\
   AcerLight.exe mode get                Read current APGeAction thermal mode\r\n\
   AcerLight.exe mode set <silent|normal|performance> [--force]\r\n\
                                         Swift SFG16-71 V1.14 AC: enable Launch Manager (can raise CPU power)\r\n\
+  AcerLight.exe auto <on|off|status>    Toggle automatic Normal <-> Performance switching (in tray)\r\n\
   AcerLight.exe fan release             Clear that flag without changing the selected mode\r\n\
   AcerLight.exe charge get              Read current BatteryControl charge limit (80/100)\r\n\
   AcerLight.exe charge set <80|100> [--force]\r\n\
@@ -236,6 +255,7 @@ pub fn run_cli(args: &[String], backend: &dyn AcerBackend) -> i32 {
                 }
             }
         }
+        "auto" => handle_auto(&args[1..]),
         "mode" | "fan" => handle_mode(&args[1..], backend),
         "charge" | "battery" => handle_charge(&args[1..], backend),
         "self-test" => handle_self_test(&args[1..], backend),
@@ -268,6 +288,7 @@ fn handle_mode(args: &[String], backend: &dyn AcerBackend) -> i32 {
     };
     let force = args.iter().any(|a| a.eq_ignore_ascii_case("--force"));
     match sub.as_str() {
+        "auto" => handle_auto(&args[1..]),
         "get" => {
             let probe = diagnose(backend);
             match probe.fan.current_mode() {
@@ -297,6 +318,10 @@ fn handle_mode(args: &[String], backend: &dyn AcerBackend) -> i32 {
             };
             match set_thermal_mode(backend, mode, force) {
                 Ok(confirmed) => {
+                    if is_auto_mode_enabled() {
+                        let _ = set_auto_mode_enabled(false);
+                        broadcast_config_changed();
+                    }
                     log_activity(false, &format!("CLI mode set -> {confirmed}"));
                     emit_stdout(&format!("Thermal mode set to {confirmed}\r\n"));
                     0
@@ -315,6 +340,82 @@ fn handle_mode(args: &[String], backend: &dyn AcerBackend) -> i32 {
     }
 }
 
+fn handle_auto(args: &[String]) -> i32 {
+    let sub = args
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "status".to_string());
+    match sub.as_str() {
+        "on" | "enable" | "normal-performance" | "normal-perf" => {
+            match set_auto_mode_enabled(true) {
+                Ok(()) => {
+                    broadcast_config_changed();
+                    log_activity(false, "CLI auto -> enabled (Normal <-> Performance)");
+                    emit_stdout(
+                        "Auto mode enabled (Normal <-> Performance). Active while AcerLight tray is running.\r\n",
+                    );
+                    0
+                }
+                Err(e) => {
+                    emit_stderr(&format!("Error: {e}\r\n"));
+                    1
+                }
+            }
+        }
+        "off" | "disable" => match set_auto_mode_enabled(false) {
+            Ok(()) => {
+                broadcast_config_changed();
+                log_activity(false, "CLI auto -> disabled");
+                emit_stdout("Auto mode disabled.\r\n");
+                0
+            }
+            Err(e) => {
+                emit_stderr(&format!("Error: {e}\r\n"));
+                1
+            }
+        },
+        "status" => {
+            let enabled = is_auto_mode_enabled();
+            let sample = read_oneshot_telemetry();
+            let ac = match sample.ac_online {
+                Some(true) => "AC",
+                Some(false) => "Battery",
+                None => "Unknown",
+            };
+            let cpu = sample
+                .cpu_pct
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "N/A".to_string());
+            let pkg = sample
+                .pkg_power_w
+                .map(|v| format!("{v:.1} W"))
+                .unwrap_or_else(|| "N/A".to_string());
+            let temp = sample
+                .tcpu_c
+                .map(|v| format!("{v:.1} C"))
+                .unwrap_or_else(|| "N/A".to_string());
+            let sensor = if sample.esif_available {
+                "Intel IPF WMI + Win32 CPU"
+            } else {
+                "Win32 CPU only"
+            };
+            emit_stdout(&format!(
+                "Auto Mode : {}\r\nPower     : {ac}\r\nCPU       : {cpu}\r\nPackage   : {pkg}\r\nCPU Temp  : {temp}\r\nTelemetry : {sensor}\r\n",
+                if enabled {
+                    "Enabled (Normal <-> Performance)"
+                } else {
+                    "Disabled"
+                }
+            ));
+            0
+        }
+        _ => {
+            emit_stderr("Usage: AcerLight auto <on|off|status>\r\n");
+            2
+        }
+    }
+}
+
 fn handle_charge(args: &[String], backend: &dyn AcerBackend) -> i32 {
     let Some(sub) = args.first().map(|s| s.to_ascii_lowercase()) else {
         emit_stderr("Usage: AcerLight charge get | charge set <80|100> [--force]\r\n");
@@ -322,6 +423,7 @@ fn handle_charge(args: &[String], backend: &dyn AcerBackend) -> i32 {
     };
     let force = args.iter().any(|a| a.eq_ignore_ascii_case("--force"));
     match sub.as_str() {
+        "auto" => handle_auto(&args[1..]),
         "get" => {
             let probe = diagnose(backend);
             match probe.charge.current_limit() {
